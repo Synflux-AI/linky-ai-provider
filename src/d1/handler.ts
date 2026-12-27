@@ -51,6 +51,15 @@ async function readOptionalJsonBody(req: Request): Promise<Record<string, unknow
   }
 }
 
+function optionalStringField(value: unknown, fieldName: string): string | null {
+  if (value === undefined || value === null) return null
+  if (typeof value !== 'string') {
+    throw new AiProviderError(400, 'VALIDATION_ERROR', `${fieldName} 必须是字符串或 null。`)
+  }
+  const trimmed = value.trim()
+  return trimmed || null
+}
+
 function requireManage(ctx: AiProviderRequestContext): void {
   if (!ctx.canManage) {
     throw new AiProviderError(403, 'FORBIDDEN', '无权执行此操作。')
@@ -118,7 +127,7 @@ export async function handleAiProviderRequest(
       requireManage(ctx)
       const keyId = decodeSegment(keyTestMatch[1])
       const body = await readOptionalJsonBody(req)
-      const modelId = typeof body.modelId === 'string' && body.modelId.trim() ? body.modelId.trim() : undefined
+      const modelId = optionalStringField(body.modelId, 'modelId') ?? undefined
       return jsonResponse(await store.testKey(keyId, modelId, scope, ctx.fetcher))
     }
 
@@ -139,7 +148,7 @@ export async function handleAiProviderRequest(
 
     if (path === '/routes') {
       if (method !== 'GET') return jsonResponse({ error: '不支持的请求方法。' }, 405)
-      const routes = await store.listRoutes()
+      const routes = await store.listRoutes(scope)
       return jsonResponse({ routes })
     }
 
@@ -149,8 +158,8 @@ export async function handleAiProviderRequest(
       if (method === 'PUT' || method === 'PATCH') {
         requireManage(ctx)
         const body = await readJsonBody(req)
-        const keyId = typeof body.key_id === 'string' && body.key_id.trim() ? body.key_id.trim() : null
-        const modelId = typeof body.model_id === 'string' && body.model_id.trim() ? body.model_id.trim() : null
+        const keyId = optionalStringField(body.key_id, 'key_id')
+        const modelId = optionalStringField(body.model_id, 'model_id')
         return jsonResponse(await store.setRoute(feature, { key_id: keyId, model_id: modelId }, scope))
       }
       if (method === 'DELETE') {

@@ -138,7 +138,7 @@ export async function invokeModel(options) {
         const detail = err instanceof Error ? redactSecret(err.message, apiKey) : '网络异常';
         throw new Error(`模型请求失败：${detail}`);
     }
-    if (response.status >= 300 && response.status < 400) {
+    if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
         await response.body?.cancel().catch(() => { });
         throw new Error(`模型请求被重定向拦截 (${response.status})。`);
     }
@@ -146,13 +146,17 @@ export async function invokeModel(options) {
         await response.body?.cancel().catch(() => { });
         throw new Error(`模型请求失败 (${response.status})。`);
     }
-    let data;
+    let parsedJson;
     try {
-        data = (await response.json());
+        parsedJson = await response.json();
     }
     catch {
         throw new Error('模型响应不是合法 JSON。');
     }
+    if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) {
+        throw new Error('模型响应格式无效。');
+    }
+    const data = parsedJson;
     let rawText = '';
     let usage;
     switch (options.protocol) {
@@ -162,8 +166,19 @@ export async function invokeModel(options) {
             }
             else if (Array.isArray(data.output)) {
                 const parts = data.output.flatMap((item) => {
-                    const content = item?.content;
-                    return Array.isArray(content) ? content : [];
+                    if (!item || typeof item !== 'object')
+                        return [];
+                    const record = item;
+                    if (record.type !== undefined && record.type !== 'message')
+                        return [];
+                    if (!Array.isArray(record.content))
+                        return [];
+                    return record.content.filter((part) => {
+                        if (!part || typeof part !== 'object')
+                            return false;
+                        const p = part;
+                        return p.type === undefined || p.type === 'output_text';
+                    });
                 });
                 rawText = joinParts(parts);
             }
@@ -174,7 +189,13 @@ export async function invokeModel(options) {
         }
         case 'anthropic_messages': {
             if (Array.isArray(data.content)) {
-                rawText = joinParts(data.content);
+                const parts = data.content.filter((part) => {
+                    if (!part || typeof part !== 'object')
+                        return false;
+                    const p = part;
+                    return p.type === undefined || p.type === 'text';
+                });
+                rawText = joinParts(parts);
             }
             if (data.usage && typeof data.usage === 'object') {
                 usage = data.usage;
@@ -183,7 +204,8 @@ export async function invokeModel(options) {
         }
         case 'gemini_v1beta': {
             const candidates = data.candidates;
-            rawText = joinParts(candidates?.[0]?.content?.parts);
+            const parts = candidates?.[0]?.content?.parts?.filter((part) => part.thought !== true);
+            rawText = joinParts(parts);
             if (data.usageMetadata && typeof data.usageMetadata === 'object') {
                 usage = data.usageMetadata;
             }
@@ -224,7 +246,8 @@ export async function testModelKey(options) {
         };
     }
     catch (err) {
-        const rawMsg = err instanceof Error ? redactSecret(err.message, options.apiKey) : '';
+        const cleanKey = options.apiKey.trim();
+        const rawMsg = err instanceof Error ? redactSecret(redactSecret(err.message, cleanKey), options.apiKey) : '';
         return {
             ok: false,
             model: options.model,

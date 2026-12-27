@@ -100,6 +100,8 @@ interface KeyRow {
   updated_at: number
 }
 
+type PublicKeyRow = Omit<KeyRow, 'api_key_enc'>
+
 interface KeyJoinRow extends KeyRow {
   provider_base_url: string
   provider_visibility: ProviderVisibility
@@ -133,7 +135,7 @@ function parseModelsJson(raw: string): AiModelEntry[] {
   }
 }
 
-function toPublicKey(row: KeyRow): AiProviderKey {
+function toPublicKey(row: PublicKeyRow): AiProviderKey {
   return {
     id: row.id,
     provider_id: row.provider_id,
@@ -170,6 +172,29 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
       throw new AiProviderError(400, 'INVALID_URL', checked.error)
     }
     return checked.normalizedUrl
+  }
+
+  const parseOptionalUrlOverride = (value: unknown): string | null => {
+    if (value === undefined || value === null) return null
+    if (typeof value !== 'string') {
+      throw new AiProviderError(400, 'VALIDATION_ERROR', '覆盖地址必须是字符串。')
+    }
+    const trimmed = value.trim()
+    if (!trimmed) return null
+    return validateUrl(requiredText(trimmed, '覆盖地址', 2048))
+  }
+
+  const parseRequiredModels = (value: unknown): AiModelEntry[] => {
+    let models: AiModelEntry[]
+    try {
+      models = validateModelsInput(value)
+    } catch (err) {
+      throw new AiProviderError(400, 'VALIDATION_ERROR', err instanceof Error ? err.message : '模型列表无效。')
+    }
+    if (models.length === 0) {
+      throw new AiProviderError(400, 'VALIDATION_ERROR', '请至少配置一个模型。')
+    }
+    return models
   }
 
   const getVisibleProvider = async (id: string, scope?: AiProviderScope): Promise<ProviderRow | null> => {
@@ -219,7 +244,7 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
     const keyQuery = scope?.actorId
       ? db
           .prepare(
-            `SELECT k.id, k.provider_id, k.label, k.api_key_enc, k.api_key_hint, k.default_protocol,
+            `SELECT k.id, k.provider_id, k.label, k.api_key_hint, k.default_protocol,
                     k.base_url_override, k.models_json, k.is_default, k.default_model_id, k.created_at, k.updated_at
              FROM ai_provider_keys k
              INNER JOIN ai_providers p ON p.id = k.provider_id
@@ -228,7 +253,7 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
           )
           .bind(scope.actorId)
       : db.prepare(
-          `SELECT k.id, k.provider_id, k.label, k.api_key_enc, k.api_key_hint, k.default_protocol,
+          `SELECT k.id, k.provider_id, k.label, k.api_key_hint, k.default_protocol,
                   k.base_url_override, k.models_json, k.is_default, k.default_model_id, k.created_at, k.updated_at
            FROM ai_provider_keys k
            INNER JOIN ai_providers p ON p.id = k.provider_id
@@ -236,7 +261,7 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
            ORDER BY k.created_at ASC, k.id ASC`,
         )
 
-    const [pRes, kRes] = await Promise.all([providerQuery.all<ProviderRow>(), keyQuery.all<KeyRow>()])
+    const [pRes, kRes] = await Promise.all([providerQuery.all<ProviderRow>(), keyQuery.all<PublicKeyRow>()])
     const groups = new Map<string, AiProvider>()
     for (const row of pRes.results ?? []) {
       groups.set(row.id, {
@@ -262,10 +287,14 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
     if (!isProviderVisibility(visibility)) {
       throw new AiProviderError(400, 'VALIDATION_ERROR', '可见性配置无效。')
     }
+    const actorId = scope?.actorId?.trim() || ''
+    if (visibility === 'private' && !actorId) {
+      throw new AiProviderError(400, 'VALIDATION_ERROR', '创建私有供应商必须提供操作者身份。')
+    }
     const baseUrl = validateUrl(requiredText(input.base_url, 'Base URL', 2048))
     const id = crypto.randomUUID()
     const now = Date.now()
-    const createdBy = scope?.actorId?.trim() || 'system'
+    const createdBy = actorId || 'system'
     await db
       .prepare(
         `INSERT INTO ai_providers (id, name, preset, base_url, visibility, created_by, created_at, updated_at)
@@ -293,6 +322,15 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
     if (!isProviderVisibility(visibility)) {
       throw new AiProviderError(400, 'VALIDATION_ERROR', '可见性配置无效。')
     }
+    const actorId = scope?.actorId?.trim() || ''
+    if (visibility === 'private') {
+      if (!actorId) {
+        throw new AiProviderError(400, 'VALIDATION_ERROR', '私有供应商必须提供操作者身份。')
+      }
+      if (existing.visibility !== 'private' && existing.created_by !== actorId) {
+        throw new AiProviderError(403, 'FORBIDDEN', '仅创建者可将供应商切换为私有。')
+      }
+    }
     const baseUrl =
       input.base_url !== undefined ? validateUrl(requiredText(input.base_url, 'Base URL', 2048)) : existing.base_url
     const now = Date.now()
@@ -302,12 +340,45 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
       )
       .bind(name, preset, baseUrl, visibility, now, id)
       .run()
+
+    if (visibility !== existing.visibility) {
+      if (existing.visibility === 'team' && visibility === 'private') {
+        await db
+          .prepare(
+            `UPDATE ai_feature_routes
+             SET key_id = NULL, model_id = NULL, updated_at = ?1
+             WHERE key_id IN (SELECT id FROM ai_provider_keys WHERE provider_id = ?2)`,
+          )
+          .bind(now, id)
+          .run()
+      }
+      const defaultKey = await db
+        .prepare(
+          `SELECT id FROM ai_provider_keys
+           WHERE provider_id = ?1 AND is_default = 1
+           ORDER BY updated_at DESC, id ASC LIMIT 1`,
+        )
+        .bind(id)
+        .first<{ id: string }>()
+      if (defaultKey) {
+        await clearDefaultInScope({ ...existing, visibility }, defaultKey.id)
+      }
+    }
     return { id }
   }
 
   const deleteProvider = async (id: string, scope?: AiProviderScope): Promise<{ ok: true }> => {
     const existing = await getVisibleProvider(id, scope)
     if (!existing) throw new AiProviderError(404, 'NOT_FOUND', '供应商不存在或无权访问。')
+    const now = Date.now()
+    await db
+      .prepare(
+        `UPDATE ai_feature_routes
+         SET key_id = NULL, model_id = NULL, updated_at = ?1
+         WHERE key_id IN (SELECT id FROM ai_provider_keys WHERE provider_id = ?2)`,
+      )
+      .bind(now, id)
+      .run()
     await db.prepare('DELETE FROM ai_providers WHERE id = ?1').bind(id).run()
     return { ok: true }
   }
@@ -328,19 +399,12 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
     if (!rawKey || !/^[!-~]{8,4096}$/.test(rawKey)) {
       throw new AiProviderError(400, 'VALIDATION_ERROR', 'API Key 格式无效（需 8~4096 个可见 ASCII 字符）。')
     }
-    let models: AiModelEntry[]
-    try {
-      models = validateModelsInput(input.models)
-    } catch (err) {
-      throw new AiProviderError(400, 'VALIDATION_ERROR', err instanceof Error ? err.message : '模型列表无效。')
-    }
+    const models = parseRequiredModels(input.models)
     const defaultModelId = input.default_model_id ?? models[0]?.id ?? null
     if (defaultModelId !== null && !models.some((item) => item.id === defaultModelId)) {
       throw new AiProviderError(400, 'VALIDATION_ERROR', '默认模型必须存在于模型列表中。')
     }
-    const baseUrlOverride = input.base_url_override?.trim()
-      ? validateUrl(requiredText(input.base_url_override, '覆盖地址', 2048))
-      : null
+    const baseUrlOverride = parseOptionalUrlOverride(input.base_url_override)
 
     const id = crypto.randomUUID()
     const encrypted = await encryptApiKey(options.secret, id, rawKey, options.hkdfInfo)
@@ -409,11 +473,7 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
 
     let models = parseModelsJson(existing.models_json)
     if (input.models !== undefined) {
-      try {
-        models = validateModelsInput(input.models)
-      } catch (err) {
-        throw new AiProviderError(400, 'VALIDATION_ERROR', err instanceof Error ? err.message : '模型列表无效。')
-      }
+      models = parseRequiredModels(input.models)
     }
 
     const defaultModelId =
@@ -428,9 +488,7 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
 
     const baseUrlOverride =
       input.base_url_override !== undefined
-        ? input.base_url_override?.trim()
-          ? validateUrl(requiredText(input.base_url_override, '覆盖地址', 2048))
-          : null
+        ? parseOptionalUrlOverride(input.base_url_override)
         : existing.base_url_override
 
     const rawKey = typeof input.api_key === 'string' ? input.api_key.trim() : ''
@@ -467,6 +525,22 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
       )
       .run()
 
+    if (input.models !== undefined) {
+      const modelIds = new Set(models.map((item) => item.id))
+      const boundRoutes = await db
+        .prepare('SELECT feature, model_id FROM ai_feature_routes WHERE key_id = ?1 AND model_id IS NOT NULL')
+        .bind(keyId)
+        .all<{ feature: string; model_id: string }>()
+      for (const route of boundRoutes.results ?? []) {
+        if (!modelIds.has(route.model_id)) {
+          await db
+            .prepare('UPDATE ai_feature_routes SET model_id = NULL, updated_at = ?1 WHERE feature = ?2')
+            .bind(now, route.feature)
+            .run()
+        }
+      }
+    }
+
     if (isDefault === 1) {
       await clearDefaultInScope(
         {
@@ -488,14 +562,36 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
   const deleteKey = async (keyId: string, scope?: AiProviderScope): Promise<{ ok: true }> => {
     const existing = await getVisibleKey(keyId, scope)
     if (!existing) throw new AiProviderError(404, 'NOT_FOUND', '密钥不存在或无权访问。')
+    const now = Date.now()
+    await db
+      .prepare('UPDATE ai_feature_routes SET key_id = NULL, model_id = NULL, updated_at = ?1 WHERE key_id = ?2')
+      .bind(now, keyId)
+      .run()
     await db.prepare('DELETE FROM ai_provider_keys WHERE id = ?1').bind(keyId).run()
     return { ok: true }
   }
 
-  const listRoutes = async (): Promise<AiFeatureRoute[]> => {
-    const res = await db
-      .prepare('SELECT feature, key_id, model_id, updated_at FROM ai_feature_routes ORDER BY feature ASC')
-      .all<RouteRow>()
+  const listRoutes = async (scope?: AiProviderScope): Promise<AiFeatureRoute[]> => {
+    const query = scope?.actorId
+      ? db
+          .prepare(
+            `SELECT r.feature, r.key_id, r.model_id, r.updated_at
+             FROM ai_feature_routes r
+             LEFT JOIN ai_provider_keys k ON k.id = r.key_id
+             LEFT JOIN ai_providers p ON p.id = k.provider_id
+             WHERE r.key_id IS NULL OR p.visibility = 'team' OR p.created_by = ?1
+             ORDER BY r.feature ASC`,
+          )
+          .bind(scope.actorId)
+      : db.prepare(
+          `SELECT r.feature, r.key_id, r.model_id, r.updated_at
+           FROM ai_feature_routes r
+           LEFT JOIN ai_provider_keys k ON k.id = r.key_id
+           LEFT JOIN ai_providers p ON p.id = k.provider_id
+           WHERE r.key_id IS NULL OR p.visibility = 'team'
+           ORDER BY r.feature ASC`,
+        )
+    const res = await query.all<RouteRow>()
     return res.results ?? []
   }
 
@@ -511,6 +607,9 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
     if (keyId) {
       const key = await getVisibleKey(keyId, scope)
       if (!key) throw new AiProviderError(404, 'NOT_FOUND', '路由引用的密钥不存在或无权访问。')
+      if (key.provider_visibility !== 'team') {
+        throw new AiProviderError(400, 'VALIDATION_ERROR', '全局场景路由仅支持绑定团队共享密钥。')
+      }
       if (modelId && !parseModelsJson(key.models_json).some((item) => item.id === modelId)) {
         throw new AiProviderError(400, 'VALIDATION_ERROR', '路由引用的模型不在该密钥的模型列表中。')
       }

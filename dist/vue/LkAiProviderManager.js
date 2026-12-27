@@ -134,18 +134,23 @@ export const LkAiProviderManager = defineComponent({
             saving.value = true;
             providerError.value = '';
             try {
-                const payload = {
+                const basePayload = {
                     name: providerName.value.trim(),
                     preset: providerPreset.value,
                     base_url: providerBaseUrl.value.trim(),
-                    visibility: props.showVisibility ? providerVisibility.value : 'team',
                 };
                 if (editingProviderId.value) {
-                    await props.client.updateProvider(editingProviderId.value, payload);
+                    const updatePayload = props.showVisibility
+                        ? { ...basePayload, visibility: providerVisibility.value }
+                        : basePayload;
+                    await props.client.updateProvider(editingProviderId.value, updatePayload);
                     notice.value = { tone: 'ok', message: '供应商已更新。' };
                 }
                 else {
-                    await props.client.createProvider(payload);
+                    await props.client.createProvider({
+                        ...basePayload,
+                        visibility: props.showVisibility ? providerVisibility.value : 'team',
+                    });
                     notice.value = { tone: 'ok', message: '供应商已创建。' };
                 }
                 providerDialogOpen.value = false;

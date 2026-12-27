@@ -77,7 +77,7 @@ if (resolved) {
 
 ## Vue 3 Usage
 
-Import `@linky/ui/tokens-neutral.css`, `@linky/ui/primitives-neutral.css` (or the standard `@linky/ui/vue.css`), and `@linky/ai-provider/vue.css`, then mount `<LkAiProviderManager>`:
+Import `@linky/ui/vue.css` (or `@linky/ui/vue-neutral.css` for custom-brand apps) together with `@linky/ai-provider/vue.css`, then mount `<LkAiProviderManager>`:
 
 ```ts
 import { createHttpAiProviderClient } from '@linky/ai-provider/core'

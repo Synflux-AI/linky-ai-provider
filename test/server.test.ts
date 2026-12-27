@@ -63,7 +63,26 @@ describe('SSRF guard (validateProviderUrl)', () => {
     'https://[fe80::1%25en0]',
     'https://[::ffff:127.0.0.1]',
     'https://[::ffff:169.254.169.254]',
+    'https://[::ffff:0:127.0.0.1]',
+    'https://[::ffff:0:169.254.169.254]',
+    'https://[2001:2::1]',
+    'https://[2001:10::1]',
+    'https://[2001:20::1]',
     'https://[2001:db8::1]',
+    'https://%31%36%39.254.169.254/latest/meta-data',
+    'https://%31%32%37.0.0.1',
+    'https://%31%32%37.%31',
+    'https://10.0.0.%31',
+    'https://１２７.０.０.１',
+    'https://①②⑦.0.0.1',
+    'https://127.0.0.1。',
+    'https://127.0.0.1\u0000',
+    'https://foo.%6c%6f%63%61%6c',
+    'https://db.%69%6e%74%65%72%6e%61%6c',
+    'https://evil.internal..',
+    'https://localhost..',
+    'https://127.0.0.1..',
+    'https://.openai.com',
     'https://localhost',
     'https://service.local',
     'https://db.internal',
@@ -74,6 +93,13 @@ describe('SSRF guard (validateProviderUrl)', () => {
     for (const url of blockedUrls) {
       expect(validateProviderUrl(url).ok, `expected blocked: ${url}`).toBe(false)
     }
+    expect(
+      validateProviderUrl('https://api.openai.com..', { allowedHosts: ['api.openai.com'] }).ok,
+    ).toBe(false)
+    expect(
+      validateProviderUrl('https://api.openai.com.', { allowedHosts: ['api.openai.com'] }).ok,
+    ).toBe(true)
+    expect(validateProviderUrl('https://[2001:4860:4860::8888]').ok).toBe(true)
   })
 })
 
@@ -248,5 +274,99 @@ describe('invokeModel and testModelKey', () => {
     expect(res.protocol).toBe('openai_responses')
     expect(res.latencyMs).toBeGreaterThanOrEqual(0)
     expect(res.message).toBe('连接成功')
+  })
+
+  it('handles opaqueredirect, primitive JSON, reasoning traces, and padded apiKey redaction', async () => {
+    const opaqueRedirectFetch = (async () => ({
+      type: 'opaqueredirect',
+      status: 0,
+      ok: false,
+      body: null,
+    })) as unknown as typeof fetch
+    await expect(
+      invokeModel({
+        baseUrl: 'https://api.openai.com',
+        apiKey: 'sk-opaque-test',
+        model: 'gpt-4.1',
+        protocol: 'openai_responses',
+        userPrompt: 'hi',
+        fetcher: opaqueRedirectFetch,
+      }),
+    ).rejects.toThrow(/重定向/)
+
+    for (const badBody of ['null', '123', '"hello"', '[]']) {
+      const badJsonFetch = (async () =>
+        new Response(badBody, { status: 200, headers: { 'Content-Type': 'application/json' } })) as unknown as typeof fetch
+      await expect(
+        invokeModel({
+          baseUrl: 'https://api.openai.com',
+          apiKey: 'sk-bad-json',
+          model: 'gpt-4.1',
+          protocol: 'openai_chat',
+          userPrompt: 'hi',
+          fetcher: badJsonFetch,
+        }),
+      ).rejects.toThrow('模型响应格式无效。')
+    }
+
+    const reasoningRespFetch = (async () =>
+      Response.json({
+        output: [
+          { type: 'reasoning', content: [{ type: 'summary_text', text: 'internal thought' }] },
+          {
+            type: 'message',
+            content: [
+              { type: 'reasoning', text: 'hidden' },
+              { type: 'output_text', text: 'final answer' },
+            ],
+          },
+        ],
+      })) as unknown as typeof fetch
+    const respResult = await invokeModel({
+      baseUrl: 'https://api.openai.com',
+      apiKey: 'sk-resp-reasoning',
+      model: 'gpt-4.1',
+      protocol: 'openai_responses',
+      userPrompt: 'hi',
+      fetcher: reasoningRespFetch,
+    })
+    expect(respResult.text).toBe('final answer')
+
+    const geminiThoughtFetch = (async () =>
+      Response.json({
+        candidates: [
+          {
+            content: {
+              parts: [
+                { text: 'chain of thought', thought: true },
+                { text: 'visible reply' },
+              ],
+            },
+          },
+        ],
+      })) as unknown as typeof fetch
+    const gemResult = await invokeModel({
+      baseUrl: 'https://generativelanguage.googleapis.com',
+      apiKey: 'AIzaTestThoughtKey',
+      model: 'gemini-2.5-flash',
+      protocol: 'gemini_v1beta',
+      userPrompt: 'hi',
+      fetcher: geminiThoughtFetch,
+    })
+    expect(gemResult.text).toBe('visible reply')
+
+    const paddedKeyFetch = (async () => {
+      throw new Error('upstream rejected sk-padded-secret')
+    }) as unknown as typeof fetch
+    const paddedProbe = await testModelKey({
+      baseUrl: 'https://api.openai.com',
+      apiKey: '  sk-padded-secret  ',
+      model: 'gpt-4.1',
+      protocol: 'openai_responses',
+      fetcher: paddedKeyFetch,
+    })
+    expect(paddedProbe.ok).toBe(false)
+    expect(paddedProbe.message).not.toContain('sk-padded-secret')
+    expect(paddedProbe.message).toContain('[REDACTED]')
   })
 })

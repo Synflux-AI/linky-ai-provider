@@ -172,7 +172,7 @@ export async function invokeModel(options: InvokeModelOptions): Promise<InvokeMo
     throw new Error(`模型请求失败：${detail}`)
   }
 
-  if (response.status >= 300 && response.status < 400) {
+  if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
     await response.body?.cancel().catch(() => {})
     throw new Error(`模型请求被重定向拦截 (${response.status})。`)
   }
@@ -181,12 +181,16 @@ export async function invokeModel(options: InvokeModelOptions): Promise<InvokeMo
     throw new Error(`模型请求失败 (${response.status})。`)
   }
 
-  let data: Record<string, unknown>
+  let parsedJson: unknown
   try {
-    data = (await response.json()) as Record<string, unknown>
+    parsedJson = await response.json()
   } catch {
     throw new Error('模型响应不是合法 JSON。')
   }
+  if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) {
+    throw new Error('模型响应格式无效。')
+  }
+  const data = parsedJson as Record<string, unknown>
 
   let rawText = ''
   let usage: Record<string, unknown> | undefined
@@ -197,8 +201,15 @@ export async function invokeModel(options: InvokeModelOptions): Promise<InvokeMo
         rawText = data.output_text
       } else if (Array.isArray(data.output)) {
         const parts = data.output.flatMap((item) => {
-          const content = (item as { content?: Array<{ text?: string }> } | null)?.content
-          return Array.isArray(content) ? content : []
+          if (!item || typeof item !== 'object') return []
+          const record = item as { type?: unknown; content?: unknown }
+          if (record.type !== undefined && record.type !== 'message') return []
+          if (!Array.isArray(record.content)) return []
+          return record.content.filter((part): part is { text?: string } => {
+            if (!part || typeof part !== 'object') return false
+            const p = part as { type?: unknown }
+            return p.type === undefined || p.type === 'output_text'
+          })
         })
         rawText = joinParts(parts)
       }
@@ -209,7 +220,12 @@ export async function invokeModel(options: InvokeModelOptions): Promise<InvokeMo
     }
     case 'anthropic_messages': {
       if (Array.isArray(data.content)) {
-        rawText = joinParts(data.content as Array<{ text?: string }>)
+        const parts = data.content.filter((part): part is { text?: string } => {
+          if (!part || typeof part !== 'object') return false
+          const p = part as { type?: unknown }
+          return p.type === undefined || p.type === 'text'
+        })
+        rawText = joinParts(parts)
       }
       if (data.usage && typeof data.usage === 'object') {
         usage = data.usage as Record<string, unknown>
@@ -217,8 +233,11 @@ export async function invokeModel(options: InvokeModelOptions): Promise<InvokeMo
       break
     }
     case 'gemini_v1beta': {
-      const candidates = data.candidates as Array<{ content?: { parts?: Array<{ text?: string }> } }> | undefined
-      rawText = joinParts(candidates?.[0]?.content?.parts)
+      const candidates = data.candidates as
+        | Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>
+        | undefined
+      const parts = candidates?.[0]?.content?.parts?.filter((part) => part.thought !== true)
+      rawText = joinParts(parts)
       if (data.usageMetadata && typeof data.usageMetadata === 'object') {
         usage = data.usageMetadata as Record<string, unknown>
       }
@@ -261,7 +280,9 @@ export async function testModelKey(options: TestModelKeyOptions): Promise<AiTest
       message: '连接成功',
     }
   } catch (err) {
-    const rawMsg = err instanceof Error ? redactSecret(err.message, options.apiKey) : ''
+    const cleanKey = options.apiKey.trim()
+    const rawMsg =
+      err instanceof Error ? redactSecret(redactSecret(err.message, cleanKey), options.apiKey) : ''
     return {
       ok: false,
       model: options.model,

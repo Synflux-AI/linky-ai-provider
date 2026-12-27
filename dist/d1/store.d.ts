@@ -60,7 +60,7 @@ export declare function createD1AiProviderStore(db: D1DatabaseLike, options: D1A
     deleteKey: (keyId: string, scope?: AiProviderScope) => Promise<{
         ok: true;
     }>;
-    listRoutes: () => Promise<AiFeatureRoute[]>;
+    listRoutes: (scope?: AiProviderScope) => Promise<AiFeatureRoute[]>;
     setRoute: (feature: string, input: {
         key_id: string | null;
         model_id?: string | null;

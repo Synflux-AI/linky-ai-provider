@@ -19,14 +19,14 @@ All paths below are relative to the host mount prefix (for example `/api/ai`). E
 | --- | --- | --- | --- | --- |
 | `GET` | `/providers` | No | `200 { providers: AiProvider[] }` | Filters to `visibility = "team"` or `created_by = actorId`. Keys omit `api_key_enc`. |
 | `POST` | `/providers` | Yes | `201 { id }` | Validates `name`, `preset`, `visibility`, and SSRF-safe `base_url`. |
-| `PATCH` | `/providers/:id` | Yes | `200 { id }` | Partial update; returns `404` when missing or not visible. |
-| `DELETE` | `/providers/:id` | Yes | `200 { ok: true }` | Cascades deletion to child keys (`ai_feature_routes.key_id` set to `NULL`). |
-| `POST` | `/providers/:id/keys` | Yes | `201 { id }` | Requires `api_key` (8..4096 printable ASCII chars). Stores `api_key_enc` and masked `api_key_hint`. |
-| `PATCH` | `/keys/:keyId` | Yes | `200 { id }` | Blank or omitted `api_key` preserves existing encrypted secret. |
-| `DELETE` | `/keys/:keyId` | Yes | `200 { ok: true }` | Deletes key and clears referencing routes. |
+| `PATCH` | `/providers/:id` | Yes | `200 { id }` | Partial update; returns `404` when missing or not visible. Switching to `private` requires creator ownership and clears bound global routes. |
+| `DELETE` | `/providers/:id` | Yes | `200 { ok: true }` | Clears referencing route `key_id`/`model_id` and cascades deletion to child keys. |
+| `POST` | `/providers/:id/keys` | Yes | `201 { id }` | Requires `api_key` (8..4096 printable ASCII chars) and non-empty `models`. Stores `api_key_enc` and masked `api_key_hint`. |
+| `PATCH` | `/keys/:keyId` | Yes | `200 { id }` | Blank or omitted `api_key` preserves existing encrypted secret. Removing a routed model clears that route's `model_id`. |
+| `DELETE` | `/keys/:keyId` | Yes | `200 { ok: true }` | Clears referencing route `key_id`/`model_id` and deletes key. |
 | `POST` | `/keys/:keyId/test` | Yes | `200 AiTestKeyResult` | Optional body `{ modelId? }`. Runs lightweight probe (`test: true`, 15s timeout). |
-| `GET` | `/routes` | No | `200 { routes: AiFeatureRoute[] }` | Lists feature-to-model routing rows. |
-| `PUT` / `PATCH` | `/routes/:feature` | Yes | `200 AiFeatureRoute` | Body `{ key_id: string \| null, model_id?: string \| null }`. Validates referenced key and model. |
+| `GET` | `/routes` | No | `200 { routes: AiFeatureRoute[] }` | Lists feature-to-model routing rows visible to the caller (never exposes another actor's private key route). |
+| `PUT` / `PATCH` | `/routes/:feature` | Yes | `200 AiFeatureRoute` | Body `{ key_id: string \| null, model_id?: string \| null }`. Validates team-shared key and model membership. |
 | `DELETE` | `/routes/:feature` | Yes | `200 { ok: true }` | Removes route so feature falls back to default model. |
 
 Unmatched paths return `null` from the D1 request handler so host routers can continue matching other routes.

@@ -109,12 +109,186 @@ describe('D1 schema and store', () => {
     )
     expect(probe.ok).toBe(true)
 
-    // Cascade delete provider -> removes keys & nulls route
+    // Cascade delete provider -> clears both key_id & model_id on route
     await store.deleteProvider(providerId, { actorId: 'alice' })
-    const routeRow = sqlite.query('SELECT key_id FROM ai_feature_routes WHERE feature = ?').get('summarize') as {
+    const routeRow = sqlite.query('SELECT key_id, model_id FROM ai_feature_routes WHERE feature = ?').get('summarize') as {
       key_id: string | null
+      model_id: string | null
     }
-    expect(routeRow.key_id).toBeNull()
+    expect(routeRow).toEqual({ key_id: null, model_id: null })
+    sqlite.close()
+  })
+
+  it('blocks private keys in global routes, hides pre-seeded private routes, and cleans orphaned model_id', async () => {
+    const { db, sqlite } = createSqliteD1Shim()
+    await db.exec!(AI_PROVIDER_D1_SCHEMA_SQL)
+    const store = createD1AiProviderStore(db, { secret: TEST_SECRET })
+
+    // Private provider requires actorId
+    await expect(
+      store.createProvider({ name: 'Anon Priv', preset: 'openai', base_url: 'https://api.openai.com', visibility: 'private' }),
+    ).rejects.toMatchObject({ status: 400, code: 'VALIDATION_ERROR' })
+
+    const { id: teamProviderId } = await store.createProvider(
+      { name: 'Team OpenAI', preset: 'openai', base_url: 'https://api.openai.com', visibility: 'team' },
+      { actorId: 'alice' },
+    )
+    const { id: teamKeyId } = await store.createKey(
+      teamProviderId,
+      {
+        label: 'Team Key',
+        api_key: 'sk-team-key-1234',
+        default_protocol: 'openai_responses',
+        models: [{ id: 'gpt-4.1' }, { id: 'gpt-4.1-mini' }],
+        is_default: true,
+        default_model_id: 'gpt-4.1',
+      },
+      { actorId: 'alice' },
+    )
+
+    const { id: privProviderId } = await store.createProvider(
+      { name: 'Alice Priv', preset: 'anthropic', base_url: 'https://api.anthropic.com', visibility: 'private' },
+      { actorId: 'alice' },
+    )
+    const { id: privKeyId } = await store.createKey(
+      privProviderId,
+      {
+        label: 'Alice Key',
+        api_key: 'sk-alice-priv-5678',
+        default_protocol: 'anthropic_messages',
+        models: [{ id: 'claude-sonnet-4-5' }],
+        is_default: true,
+        default_model_id: 'claude-sonnet-4-5',
+      },
+      { actorId: 'alice' },
+    )
+
+    // Cannot bind private key to global route
+    await expect(
+      store.setRoute('secret_feature', { key_id: privKeyId, model_id: 'claude-sonnet-4-5' }, { actorId: 'alice' }),
+    ).rejects.toMatchObject({ status: 400, code: 'VALIDATION_ERROR' })
+
+    // Pre-seed private key route directly in DB; Bob must never see it
+    sqlite
+      .query('INSERT INTO ai_feature_routes (feature, key_id, model_id, updated_at) VALUES (?, ?, ?, ?)')
+      .run('secret_feature', privKeyId, 'claude-sonnet-4-5', Date.now())
+    const bobRoutes = await store.listRoutes({ actorId: 'bob' })
+    expect(bobRoutes.some((r) => r.feature === 'secret_feature')).toBe(false)
+    const bobHttpRoutes = await handleAiProviderRequest(
+      new Request('https://app.example.com/api/ai/routes'),
+      store,
+      { canManage: false, actorId: 'bob', basePath: '/api/ai' },
+    )
+    expect(await bobHttpRoutes!.text()).not.toContain('secret_feature')
+
+    // updateKey removing routed model clears model_id while preserving key_id
+    await store.setRoute('draft', { key_id: teamKeyId, model_id: 'gpt-4.1-mini' }, { actorId: 'alice' })
+    await store.updateKey(
+      teamKeyId,
+      { models: [{ id: 'gpt-4.1' }], default_model_id: 'gpt-4.1' },
+      { actorId: 'alice' },
+    )
+    const afterModelRemoval = sqlite
+      .query('SELECT key_id, model_id FROM ai_feature_routes WHERE feature = ?')
+      .get('draft') as { key_id: string | null; model_id: string | null }
+    expect(afterModelRemoval).toEqual({ key_id: teamKeyId, model_id: null })
+
+    // deleteKey clears both key_id and model_id
+    await store.setRoute('draft', { key_id: teamKeyId, model_id: 'gpt-4.1' }, { actorId: 'alice' })
+    await store.deleteKey(teamKeyId, { actorId: 'alice' })
+    const afterDeleteKey = sqlite
+      .query('SELECT key_id, model_id FROM ai_feature_routes WHERE feature = ?')
+      .get('draft') as { key_id: string | null; model_id: string | null }
+    expect(afterDeleteKey).toEqual({ key_id: null, model_id: null })
+
+    // Empty models and non-string base_url_override rejected
+    await expect(
+      store.createKey(
+        teamProviderId,
+        {
+          label: 'Empty',
+          api_key: 'sk-empty-models-1',
+          default_protocol: 'openai_responses',
+          models: [],
+        },
+        { actorId: 'alice' },
+      ),
+    ).rejects.toMatchObject({ status: 400, code: 'VALIDATION_ERROR' })
+    await expect(
+      store.createKey(
+        teamProviderId,
+        {
+          label: 'BadOverride',
+          api_key: 'sk-bad-override-1',
+          default_protocol: 'openai_responses',
+          models: [{ id: 'gpt-4.1' }],
+          base_url_override: 123 as unknown as string,
+        },
+        { actorId: 'alice' },
+      ),
+    ).rejects.toMatchObject({ status: 400, code: 'VALIDATION_ERROR' })
+
+    // Visibility ownership & default-key scope guards
+    await expect(
+      store.updateProvider(teamProviderId, { visibility: 'private' }, { actorId: 'bob' }),
+    ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' })
+    await expect(
+      store.updateProvider(teamProviderId, { visibility: 'private' }),
+    ).rejects.toMatchObject({ status: 400, code: 'VALIDATION_ERROR' })
+
+    const { id: secondTeamKeyId } = await store.createKey(
+      teamProviderId,
+      {
+        label: 'Team Default',
+        api_key: 'sk-team-def-9999',
+        default_protocol: 'openai_responses',
+        models: [{ id: 'gpt-4.1' }],
+        is_default: true,
+        default_model_id: 'gpt-4.1',
+      },
+      { actorId: 'alice' },
+    )
+    await store.setRoute('summary', { key_id: secondTeamKeyId, model_id: 'gpt-4.1' }, { actorId: 'alice' })
+
+    // Switching private -> team clears existing team default
+    await store.updateProvider(privProviderId, { visibility: 'team' }, { actorId: 'alice' })
+    const teamDefaults = sqlite
+      .query(
+        `SELECT k.id FROM ai_provider_keys k
+         INNER JOIN ai_providers p ON p.id = k.provider_id
+         WHERE p.visibility = 'team' AND k.is_default = 1`,
+      )
+      .all() as Array<{ id: string }>
+    expect(teamDefaults).toEqual([{ id: privKeyId }])
+
+    // Switching team -> private clears bound global route
+    await store.updateKey(secondTeamKeyId, { is_default: true }, { actorId: 'alice' })
+    await store.updateProvider(teamProviderId, { visibility: 'private' }, { actorId: 'alice' })
+    const summaryAfterSwitch = sqlite
+      .query('SELECT key_id, model_id FROM ai_feature_routes WHERE feature = ?')
+      .get('summary') as { key_id: string | null; model_id: string | null }
+    expect(summaryAfterSwitch).toEqual({ key_id: null, model_id: null })
+
+    // Non-string key_id/model_id on PUT /routes/:feature returns 400
+    const badRouteReq = await handleAiProviderRequest(
+      new Request('https://app.example.com/api/ai/routes/draft', {
+        method: 'PUT',
+        body: JSON.stringify({ key_id: 42 }),
+      }),
+      store,
+      { canManage: true, actorId: 'alice', basePath: '/api/ai' },
+    )
+    expect(badRouteReq?.status).toBe(400)
+    const badModelIdReq = await handleAiProviderRequest(
+      new Request('https://app.example.com/api/ai/routes/draft', {
+        method: 'PUT',
+        body: JSON.stringify({ key_id: null, model_id: { bad: true } }),
+      }),
+      store,
+      { canManage: true, actorId: 'alice', basePath: '/api/ai' },
+    )
+    expect(badModelIdReq?.status).toBe(400)
+
     sqlite.close()
   })
 })

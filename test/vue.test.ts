@@ -318,4 +318,48 @@ describe('LkAiProviderManager', () => {
     await flush()
     expect(calls).toContain('deleteKey:k1')
   })
+
+  it('preserves private visibility when editing provider with showVisibility: false', async () => {
+    const privateSeed: AiProvider[] = [
+      {
+        ...seedProviders[0]!,
+        id: 'p-priv',
+        name: 'Private OpenAI',
+        visibility: 'private',
+      },
+    ]
+    const updatedPayloads: Array<Record<string, unknown>> = []
+    const { client } = createMemoryClient(privateSeed)
+    const origUpdate = client.updateProvider
+    client.updateProvider = async (id, input) => {
+      updatedPayloads.push(input as Record<string, unknown>)
+      return origUpdate(id, input)
+    }
+
+    const root = mount(() =>
+      h(LkAiProviderManager, {
+        client,
+        canManage: true,
+        showVisibility: false,
+        teleportTo: false,
+      }),
+    )
+    await flush()
+
+    ;(root.querySelector('[data-action="edit-provider"]') as HTMLButtonElement).click()
+    await flush()
+    const nameInput = root.querySelector('.lk-dialog input') as HTMLInputElement
+    nameInput.value = 'Private OpenAI Renamed'
+    nameInput.dispatchEvent(new Event('input'))
+    await flush()
+    const saveBtn = Array.from(root.querySelectorAll('.lk-dialog__footer button')).find((b) =>
+      b.textContent?.includes('保存'),
+    ) as HTMLButtonElement
+    saveBtn.click()
+    await flush()
+
+    expect(updatedPayloads.length).toBe(1)
+    expect('visibility' in updatedPayloads[0]!).toBe(false)
+    expect((await client.listProviders())[0]?.visibility).toBe('private')
+  })
 })
