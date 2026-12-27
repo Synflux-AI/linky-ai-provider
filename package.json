@@ -1,0 +1,64 @@
+{
+  "name": "@linky/ai-provider",
+  "version": "0.1.0",
+  "description": "Framework-agnostic multi-protocol AI provider toolkit (core, Web Standard client, D1 adapter, Vue 3 UI, contracts)",
+  "type": "module",
+  "license": "MIT",
+  "sideEffects": [
+    "**/*.css"
+  ],
+  "files": [
+    "dist",
+    "contracts",
+    "README.md"
+  ],
+  "exports": {
+    "./core": {
+      "types": "./dist/core/index.d.ts",
+      "default": "./dist/core/index.js"
+    },
+    "./server": {
+      "types": "./dist/server/index.d.ts",
+      "default": "./dist/server/index.js"
+    },
+    "./d1": {
+      "types": "./dist/d1/index.d.ts",
+      "default": "./dist/d1/index.js"
+    },
+    "./vue": {
+      "types": "./dist/vue/index.d.ts",
+      "default": "./dist/vue/index.js"
+    },
+    "./vue.css": "./dist/vue/vue.css",
+    "./contracts": {
+      "types": "./dist/contracts/index.d.ts",
+      "default": "./dist/contracts/index.js"
+    },
+    "./contracts/*": "./contracts/*"
+  },
+  "peerDependencies": {
+    "vue": ">=3.5.0",
+    "@linky/ui": "*"
+  },
+  "peerDependenciesMeta": {
+    "vue": {
+      "optional": true
+    },
+    "@linky/ui": {
+      "optional": true
+    }
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && mkdir -p dist/vue && cp src/vue/vue.css dist/vue/vue.css",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "check": "bun run build && bun run typecheck && bun test"
+  },
+  "devDependencies": {
+    "@linky/ui": "github:Synflux-AI/linky-ui#v0.6.0",
+    "@types/bun": "^1.5.0",
+    "happy-dom": "^21.0.4",
+    "typescript": "^7.1.2",
+    "vue": "^3.5.48"
+  }
+}

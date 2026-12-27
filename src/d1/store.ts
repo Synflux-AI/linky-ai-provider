@@ -1,0 +1,746 @@
+import {
+  isAiProtocol,
+  isProviderPresetId,
+  isProviderVisibility,
+  maskApiKey,
+  validateModelsInput,
+  type AiFeatureRoute,
+  type AiModelEntry,
+  type AiProtocol,
+  type AiProvider,
+  type AiProviderInput,
+  type AiProviderKey,
+  type AiProviderKeyInput,
+  type AiTestKeyResult,
+  type ProviderPresetId,
+  type ProviderVisibility,
+} from '../core/index.js'
+import { decryptApiKey, encryptApiKey } from '../server/crypto.js'
+import { testModelKey } from '../server/client.js'
+import { validateProviderUrl } from '../server/ssrf.js'
+
+export interface D1QueryResult<T = Record<string, unknown>> {
+  results?: T[]
+  success?: boolean
+  meta?: Record<string, unknown>
+}
+
+export interface D1PreparedStatementLike {
+  bind(...values: unknown[]): D1PreparedStatementLike
+  first<T = Record<string, unknown>>(colName?: string): Promise<T | null>
+  all<T = Record<string, unknown>>(): Promise<D1QueryResult<T>>
+  run(): Promise<D1QueryResult>
+}
+
+export interface D1ExecResult {
+  count?: number
+  duration?: number
+}
+
+export interface D1DatabaseLike {
+  prepare(query: string): D1PreparedStatementLike
+  exec?(query: string): Promise<D1ExecResult>
+}
+
+export interface D1AiProviderStoreOptions {
+  secret: string
+  hkdfInfo?: string
+  allowLocal?: boolean
+  allowedHosts?: readonly string[]
+}
+
+export interface AiProviderScope {
+  actorId?: string
+}
+
+export interface ResolvedAiModel {
+  keyId: string
+  providerId: string
+  baseUrl: string
+  apiKey: string
+  model: string
+  protocol: AiProtocol
+}
+
+export class AiProviderError extends Error {
+  readonly status: number
+  readonly code: string
+
+  constructor(status: number, code: string, message: string) {
+    super(message)
+    this.name = 'AiProviderError'
+    this.status = status
+    this.code = code
+  }
+}
+
+interface ProviderRow {
+  id: string
+  name: string
+  preset: ProviderPresetId
+  base_url: string
+  visibility: ProviderVisibility
+  created_by: string
+  created_at: number
+  updated_at: number
+}
+
+interface KeyRow {
+  id: string
+  provider_id: string
+  label: string
+  api_key_enc: string
+  api_key_hint: string
+  default_protocol: AiProtocol
+  base_url_override: string | null
+  models_json: string
+  is_default: number
+  default_model_id: string | null
+  created_at: number
+  updated_at: number
+}
+
+type PublicKeyRow = Omit<KeyRow, 'api_key_enc'>
+
+interface KeyJoinRow extends KeyRow {
+  provider_base_url: string
+  provider_visibility: ProviderVisibility
+  provider_created_by: string
+}
+
+interface RouteRow {
+  feature: string
+  key_id: string | null
+  model_id: string | null
+  updated_at: number
+}
+
+function requiredText(value: unknown, label: string, maxLen = 128): string {
+  if (typeof value !== 'string') {
+    throw new AiProviderError(400, 'VALIDATION_ERROR', `${label}必须是字符串。`)
+  }
+  const trimmed = value.trim()
+  if (!trimmed || trimmed.length > maxLen) {
+    throw new AiProviderError(400, 'VALIDATION_ERROR', `${label}不能为空且长度不能超过 ${maxLen}。`)
+  }
+  return trimmed
+}
+
+function parseModelsJson(raw: string): AiModelEntry[] {
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    return Array.isArray(parsed) ? (parsed as AiModelEntry[]) : []
+  } catch {
+    return []
+  }
+}
+
+function toPublicKey(row: PublicKeyRow): AiProviderKey {
+  return {
+    id: row.id,
+    provider_id: row.provider_id,
+    label: row.label,
+    api_key_hint: row.api_key_hint,
+    default_protocol: row.default_protocol,
+    base_url_override: row.base_url_override,
+    models: parseModelsJson(row.models_json),
+    is_default: row.is_default === 1,
+    default_model_id: row.default_model_id,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  }
+}
+
+function isVisibleTo(row: { visibility: string; created_by: string }, scope?: AiProviderScope): boolean {
+  if (row.visibility === 'team') return true
+  return Boolean(scope?.actorId && row.created_by === scope.actorId)
+}
+
+function pickModelFromList(models: readonly AiModelEntry[], modelId: string | undefined, defaultModelId: string | null): AiModelEntry | null {
+  const target = modelId ?? defaultModelId ?? models[0]?.id
+  if (!target) return null
+  return models.find((item) => item.id === target) ?? null
+}
+
+export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProviderStoreOptions) {
+  const validateUrl = (raw: string): string => {
+    const checked = validateProviderUrl(raw, {
+      allowLocal: options.allowLocal,
+      allowedHosts: options.allowedHosts,
+    })
+    if (!checked.ok) {
+      throw new AiProviderError(400, 'INVALID_URL', checked.error)
+    }
+    return checked.normalizedUrl
+  }
+
+  const parseOptionalUrlOverride = (value: unknown): string | null => {
+    if (value === undefined || value === null) return null
+    if (typeof value !== 'string') {
+      throw new AiProviderError(400, 'VALIDATION_ERROR', '覆盖地址必须是字符串。')
+    }
+    const trimmed = value.trim()
+    if (!trimmed) return null
+    return validateUrl(requiredText(trimmed, '覆盖地址', 2048))
+  }
+
+  const parseRequiredModels = (value: unknown): AiModelEntry[] => {
+    let models: AiModelEntry[]
+    try {
+      models = validateModelsInput(value)
+    } catch (err) {
+      throw new AiProviderError(400, 'VALIDATION_ERROR', err instanceof Error ? err.message : '模型列表无效。')
+    }
+    if (models.length === 0) {
+      throw new AiProviderError(400, 'VALIDATION_ERROR', '请至少配置一个模型。')
+    }
+    return models
+  }
+
+  const getVisibleProvider = async (id: string, scope?: AiProviderScope): Promise<ProviderRow | null> => {
+    const row = await db
+      .prepare('SELECT id, name, preset, base_url, visibility, created_by, created_at, updated_at FROM ai_providers WHERE id = ?1')
+      .bind(id)
+      .first<ProviderRow>()
+    if (!row || !isVisibleTo(row, scope)) return null
+    return row
+  }
+
+  const clearDefaultInScope = async (provider: ProviderRow, excludeKeyId: string): Promise<void> => {
+    if (provider.visibility === 'team') {
+      await db
+        .prepare(
+          `UPDATE ai_provider_keys SET is_default = 0
+           WHERE id != ?1 AND provider_id IN (SELECT id FROM ai_providers WHERE visibility = 'team')`,
+        )
+        .bind(excludeKeyId)
+        .run()
+    } else {
+      await db
+        .prepare(
+          `UPDATE ai_provider_keys SET is_default = 0
+           WHERE id != ?1 AND provider_id IN (SELECT id FROM ai_providers WHERE visibility = 'private' AND created_by = ?2)`,
+        )
+        .bind(excludeKeyId, provider.created_by)
+        .run()
+    }
+  }
+
+  const listProviders = async (scope?: AiProviderScope): Promise<AiProvider[]> => {
+    const providerQuery = scope?.actorId
+      ? db
+          .prepare(
+            `SELECT id, name, preset, base_url, visibility, created_by, created_at, updated_at
+             FROM ai_providers WHERE visibility = 'team' OR created_by = ?1
+             ORDER BY created_at ASC, id ASC`,
+          )
+          .bind(scope.actorId)
+      : db.prepare(
+          `SELECT id, name, preset, base_url, visibility, created_by, created_at, updated_at
+           FROM ai_providers WHERE visibility = 'team'
+           ORDER BY created_at ASC, id ASC`,
+        )
+
+    const keyQuery = scope?.actorId
+      ? db
+          .prepare(
+            `SELECT k.id, k.provider_id, k.label, k.api_key_hint, k.default_protocol,
+                    k.base_url_override, k.models_json, k.is_default, k.default_model_id, k.created_at, k.updated_at
+             FROM ai_provider_keys k
+             INNER JOIN ai_providers p ON p.id = k.provider_id
+             WHERE p.visibility = 'team' OR p.created_by = ?1
+             ORDER BY k.created_at ASC, k.id ASC`,
+          )
+          .bind(scope.actorId)
+      : db.prepare(
+          `SELECT k.id, k.provider_id, k.label, k.api_key_hint, k.default_protocol,
+                  k.base_url_override, k.models_json, k.is_default, k.default_model_id, k.created_at, k.updated_at
+           FROM ai_provider_keys k
+           INNER JOIN ai_providers p ON p.id = k.provider_id
+           WHERE p.visibility = 'team'
+           ORDER BY k.created_at ASC, k.id ASC`,
+        )
+
+    const [pRes, kRes] = await Promise.all([providerQuery.all<ProviderRow>(), keyQuery.all<PublicKeyRow>()])
+    const groups = new Map<string, AiProvider>()
+    for (const row of pRes.results ?? []) {
+      groups.set(row.id, {
+        ...row,
+        editable: row.visibility === 'team' || Boolean(scope?.actorId && row.created_by === scope.actorId),
+        keys: [],
+      })
+    }
+    for (const keyRow of kRes.results ?? []) {
+      const parent = groups.get(keyRow.provider_id)
+      if (parent) parent.keys.push(toPublicKey(keyRow))
+    }
+    return [...groups.values()]
+  }
+
+  const createProvider = async (input: AiProviderInput, scope?: AiProviderScope): Promise<{ id: string }> => {
+    const name = requiredText(input.name, '供应商名称')
+    const preset = input.preset ?? 'custom'
+    if (!isProviderPresetId(preset)) {
+      throw new AiProviderError(400, 'VALIDATION_ERROR', '供应商预设无效。')
+    }
+    const visibility = input.visibility ?? 'team'
+    if (!isProviderVisibility(visibility)) {
+      throw new AiProviderError(400, 'VALIDATION_ERROR', '可见性配置无效。')
+    }
+    const actorId = scope?.actorId?.trim() || ''
+    if (visibility === 'private' && !actorId) {
+      throw new AiProviderError(400, 'VALIDATION_ERROR', '创建私有供应商必须提供操作者身份。')
+    }
+    const baseUrl = validateUrl(requiredText(input.base_url, 'Base URL', 2048))
+    const id = crypto.randomUUID()
+    const now = Date.now()
+    const createdBy = actorId || 'system'
+    await db
+      .prepare(
+        `INSERT INTO ai_providers (id, name, preset, base_url, visibility, created_by, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`,
+      )
+      .bind(id, name, preset, baseUrl, visibility, createdBy, now, now)
+      .run()
+    return { id }
+  }
+
+  const updateProvider = async (
+    id: string,
+    input: Partial<AiProviderInput>,
+    scope?: AiProviderScope,
+  ): Promise<{ id: string }> => {
+    const existing = await getVisibleProvider(id, scope)
+    if (!existing) throw new AiProviderError(404, 'NOT_FOUND', '供应商不存在或无权访问。')
+
+    const name = input.name !== undefined ? requiredText(input.name, '供应商名称') : existing.name
+    const preset = input.preset ?? existing.preset
+    if (!isProviderPresetId(preset)) {
+      throw new AiProviderError(400, 'VALIDATION_ERROR', '供应商预设无效。')
+    }
+    const visibility = input.visibility ?? existing.visibility
+    if (!isProviderVisibility(visibility)) {
+      throw new AiProviderError(400, 'VALIDATION_ERROR', '可见性配置无效。')
+    }
+    const actorId = scope?.actorId?.trim() || ''
+    if (visibility === 'private') {
+      if (!actorId) {
+        throw new AiProviderError(400, 'VALIDATION_ERROR', '私有供应商必须提供操作者身份。')
+      }
+      if (existing.visibility !== 'private' && existing.created_by !== actorId) {
+        throw new AiProviderError(403, 'FORBIDDEN', '仅创建者可将供应商切换为私有。')
+      }
+    }
+    const baseUrl =
+      input.base_url !== undefined ? validateUrl(requiredText(input.base_url, 'Base URL', 2048)) : existing.base_url
+    const now = Date.now()
+    await db
+      .prepare(
+        `UPDATE ai_providers SET name = ?1, preset = ?2, base_url = ?3, visibility = ?4, updated_at = ?5 WHERE id = ?6`,
+      )
+      .bind(name, preset, baseUrl, visibility, now, id)
+      .run()
+
+    if (visibility !== existing.visibility) {
+      if (existing.visibility === 'team' && visibility === 'private') {
+        await db
+          .prepare(
+            `UPDATE ai_feature_routes
+             SET key_id = NULL, model_id = NULL, updated_at = ?1
+             WHERE key_id IN (SELECT id FROM ai_provider_keys WHERE provider_id = ?2)`,
+          )
+          .bind(now, id)
+          .run()
+      }
+      const defaultKey = await db
+        .prepare(
+          `SELECT id FROM ai_provider_keys
+           WHERE provider_id = ?1 AND is_default = 1
+           ORDER BY updated_at DESC, id ASC LIMIT 1`,
+        )
+        .bind(id)
+        .first<{ id: string }>()
+      if (defaultKey) {
+        await clearDefaultInScope({ ...existing, visibility }, defaultKey.id)
+      }
+    }
+    return { id }
+  }
+
+  const deleteProvider = async (id: string, scope?: AiProviderScope): Promise<{ ok: true }> => {
+    const existing = await getVisibleProvider(id, scope)
+    if (!existing) throw new AiProviderError(404, 'NOT_FOUND', '供应商不存在或无权访问。')
+    const now = Date.now()
+    await db
+      .prepare(
+        `UPDATE ai_feature_routes
+         SET key_id = NULL, model_id = NULL, updated_at = ?1
+         WHERE key_id IN (SELECT id FROM ai_provider_keys WHERE provider_id = ?2)`,
+      )
+      .bind(now, id)
+      .run()
+    await db.prepare('DELETE FROM ai_providers WHERE id = ?1').bind(id).run()
+    return { ok: true }
+  }
+
+  const createKey = async (
+    providerId: string,
+    input: AiProviderKeyInput,
+    scope?: AiProviderScope,
+  ): Promise<{ id: string }> => {
+    const provider = await getVisibleProvider(providerId, scope)
+    if (!provider) throw new AiProviderError(404, 'NOT_FOUND', '供应商不存在或无权访问。')
+
+    const label = requiredText(input.label, '密钥名称')
+    if (!isAiProtocol(input.default_protocol)) {
+      throw new AiProviderError(400, 'VALIDATION_ERROR', '默认协议无效。')
+    }
+    const rawKey = typeof input.api_key === 'string' ? input.api_key.trim() : ''
+    if (!rawKey || !/^[!-~]{8,4096}$/.test(rawKey)) {
+      throw new AiProviderError(400, 'VALIDATION_ERROR', 'API Key 格式无效（需 8~4096 个可见 ASCII 字符）。')
+    }
+    const models = parseRequiredModels(input.models)
+    const defaultModelId = input.default_model_id ?? models[0]?.id ?? null
+    if (defaultModelId !== null && !models.some((item) => item.id === defaultModelId)) {
+      throw new AiProviderError(400, 'VALIDATION_ERROR', '默认模型必须存在于模型列表中。')
+    }
+    const baseUrlOverride = parseOptionalUrlOverride(input.base_url_override)
+
+    const id = crypto.randomUUID()
+    const encrypted = await encryptApiKey(options.secret, id, rawKey, options.hkdfInfo)
+    const hint = maskApiKey(rawKey)
+    const isDefault = input.is_default === true ? 1 : 0
+    const now = Date.now()
+
+    await db
+      .prepare(
+        `INSERT INTO ai_provider_keys (
+          id, provider_id, label, api_key_enc, api_key_hint, default_protocol,
+          base_url_override, models_json, is_default, default_model_id, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)`,
+      )
+      .bind(
+        id,
+        providerId,
+        label,
+        encrypted,
+        hint,
+        input.default_protocol,
+        baseUrlOverride,
+        JSON.stringify(models),
+        isDefault,
+        defaultModelId,
+        now,
+        now,
+      )
+      .run()
+
+    if (isDefault === 1) await clearDefaultInScope(provider, id)
+    return { id }
+  }
+
+  const getVisibleKey = async (keyId: string, scope?: AiProviderScope): Promise<KeyJoinRow | null> => {
+    const row = await db
+      .prepare(
+        `SELECT k.id, k.provider_id, k.label, k.api_key_enc, k.api_key_hint, k.default_protocol,
+                k.base_url_override, k.models_json, k.is_default, k.default_model_id, k.created_at, k.updated_at,
+                p.base_url AS provider_base_url, p.visibility AS provider_visibility, p.created_by AS provider_created_by
+         FROM ai_provider_keys k
+         INNER JOIN ai_providers p ON p.id = k.provider_id
+         WHERE k.id = ?1`,
+      )
+      .bind(keyId)
+      .first<KeyJoinRow>()
+    if (!row || !isVisibleTo({ visibility: row.provider_visibility, created_by: row.provider_created_by }, scope)) {
+      return null
+    }
+    return row
+  }
+
+  const updateKey = async (
+    keyId: string,
+    input: Partial<AiProviderKeyInput>,
+    scope?: AiProviderScope,
+  ): Promise<{ id: string }> => {
+    const existing = await getVisibleKey(keyId, scope)
+    if (!existing) throw new AiProviderError(404, 'NOT_FOUND', '密钥不存在或无权访问。')
+
+    const label = input.label !== undefined ? requiredText(input.label, '密钥名称') : existing.label
+    const defaultProtocol = input.default_protocol ?? existing.default_protocol
+    if (!isAiProtocol(defaultProtocol)) {
+      throw new AiProviderError(400, 'VALIDATION_ERROR', '默认协议无效。')
+    }
+
+    let models = parseModelsJson(existing.models_json)
+    if (input.models !== undefined) {
+      models = parseRequiredModels(input.models)
+    }
+
+    const defaultModelId =
+      input.default_model_id !== undefined
+        ? input.default_model_id || null
+        : existing.default_model_id && models.some((item) => item.id === existing.default_model_id)
+          ? existing.default_model_id
+          : (models[0]?.id ?? null)
+    if (defaultModelId !== null && !models.some((item) => item.id === defaultModelId)) {
+      throw new AiProviderError(400, 'VALIDATION_ERROR', '默认模型必须存在于模型列表中。')
+    }
+
+    const baseUrlOverride =
+      input.base_url_override !== undefined
+        ? parseOptionalUrlOverride(input.base_url_override)
+        : existing.base_url_override
+
+    const rawKey = typeof input.api_key === 'string' ? input.api_key.trim() : ''
+    let apiKeyEnc = existing.api_key_enc
+    let apiKeyHint = existing.api_key_hint
+    if (rawKey) {
+      if (!/^[!-~]{8,4096}$/.test(rawKey)) {
+        throw new AiProviderError(400, 'VALIDATION_ERROR', 'API Key 格式无效（需 8~4096 个可见 ASCII 字符）。')
+      }
+      apiKeyEnc = await encryptApiKey(options.secret, keyId, rawKey, options.hkdfInfo)
+      apiKeyHint = maskApiKey(rawKey)
+    }
+
+    const isDefault = input.is_default !== undefined ? (input.is_default ? 1 : 0) : existing.is_default
+    const now = Date.now()
+    await db
+      .prepare(
+        `UPDATE ai_provider_keys
+         SET label = ?1, api_key_enc = ?2, api_key_hint = ?3, default_protocol = ?4,
+             base_url_override = ?5, models_json = ?6, is_default = ?7, default_model_id = ?8, updated_at = ?9
+         WHERE id = ?10`,
+      )
+      .bind(
+        label,
+        apiKeyEnc,
+        apiKeyHint,
+        defaultProtocol,
+        baseUrlOverride,
+        JSON.stringify(models),
+        isDefault,
+        defaultModelId,
+        now,
+        keyId,
+      )
+      .run()
+
+    if (input.models !== undefined) {
+      const modelIds = new Set(models.map((item) => item.id))
+      const boundRoutes = await db
+        .prepare('SELECT feature, model_id FROM ai_feature_routes WHERE key_id = ?1 AND model_id IS NOT NULL')
+        .bind(keyId)
+        .all<{ feature: string; model_id: string }>()
+      for (const route of boundRoutes.results ?? []) {
+        if (!modelIds.has(route.model_id)) {
+          await db
+            .prepare('UPDATE ai_feature_routes SET model_id = NULL, updated_at = ?1 WHERE feature = ?2')
+            .bind(now, route.feature)
+            .run()
+        }
+      }
+    }
+
+    if (isDefault === 1) {
+      await clearDefaultInScope(
+        {
+          id: existing.provider_id,
+          name: '',
+          preset: 'custom',
+          base_url: existing.provider_base_url,
+          visibility: existing.provider_visibility,
+          created_by: existing.provider_created_by,
+          created_at: 0,
+          updated_at: 0,
+        },
+        keyId,
+      )
+    }
+    return { id: keyId }
+  }
+
+  const deleteKey = async (keyId: string, scope?: AiProviderScope): Promise<{ ok: true }> => {
+    const existing = await getVisibleKey(keyId, scope)
+    if (!existing) throw new AiProviderError(404, 'NOT_FOUND', '密钥不存在或无权访问。')
+    const now = Date.now()
+    await db
+      .prepare('UPDATE ai_feature_routes SET key_id = NULL, model_id = NULL, updated_at = ?1 WHERE key_id = ?2')
+      .bind(now, keyId)
+      .run()
+    await db.prepare('DELETE FROM ai_provider_keys WHERE id = ?1').bind(keyId).run()
+    return { ok: true }
+  }
+
+  const listRoutes = async (scope?: AiProviderScope): Promise<AiFeatureRoute[]> => {
+    const query = scope?.actorId
+      ? db
+          .prepare(
+            `SELECT r.feature, r.key_id, r.model_id, r.updated_at
+             FROM ai_feature_routes r
+             LEFT JOIN ai_provider_keys k ON k.id = r.key_id
+             LEFT JOIN ai_providers p ON p.id = k.provider_id
+             WHERE r.key_id IS NULL OR p.visibility = 'team' OR p.created_by = ?1
+             ORDER BY r.feature ASC`,
+          )
+          .bind(scope.actorId)
+      : db.prepare(
+          `SELECT r.feature, r.key_id, r.model_id, r.updated_at
+           FROM ai_feature_routes r
+           LEFT JOIN ai_provider_keys k ON k.id = r.key_id
+           LEFT JOIN ai_providers p ON p.id = k.provider_id
+           WHERE r.key_id IS NULL OR p.visibility = 'team'
+           ORDER BY r.feature ASC`,
+        )
+    const res = await query.all<RouteRow>()
+    return res.results ?? []
+  }
+
+  const setRoute = async (
+    feature: string,
+    input: { key_id: string | null; model_id?: string | null },
+    scope?: AiProviderScope,
+  ): Promise<AiFeatureRoute> => {
+    const cleanFeature = requiredText(feature, '场景标识', 128)
+    const keyId = input.key_id ? requiredText(input.key_id, '密钥 ID', 128) : null
+    const modelId = input.model_id ? requiredText(input.model_id, '模型 ID', 256) : null
+
+    if (keyId) {
+      const key = await getVisibleKey(keyId, scope)
+      if (!key) throw new AiProviderError(404, 'NOT_FOUND', '路由引用的密钥不存在或无权访问。')
+      if (key.provider_visibility !== 'team') {
+        throw new AiProviderError(400, 'VALIDATION_ERROR', '全局场景路由仅支持绑定团队共享密钥。')
+      }
+      if (modelId && !parseModelsJson(key.models_json).some((item) => item.id === modelId)) {
+        throw new AiProviderError(400, 'VALIDATION_ERROR', '路由引用的模型不在该密钥的模型列表中。')
+      }
+    } else if (modelId) {
+      throw new AiProviderError(400, 'VALIDATION_ERROR', '未指定密钥时不能单独指定模型。')
+    }
+
+    const updatedAt = Date.now()
+    await db
+      .prepare(
+        `INSERT INTO ai_feature_routes (feature, key_id, model_id, updated_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(feature) DO UPDATE SET key_id = excluded.key_id, model_id = excluded.model_id, updated_at = excluded.updated_at`,
+      )
+      .bind(cleanFeature, keyId, modelId, updatedAt)
+      .run()
+    return { feature: cleanFeature, key_id: keyId, model_id: modelId, updated_at: updatedAt }
+  }
+
+  const deleteRoute = async (feature: string): Promise<{ ok: true }> => {
+    const cleanFeature = requiredText(feature, '场景标识', 128)
+    await db.prepare('DELETE FROM ai_feature_routes WHERE feature = ?1').bind(cleanFeature).run()
+    return { ok: true }
+  }
+
+  const resolveFromRow = async (row: KeyJoinRow, modelId?: string): Promise<ResolvedAiModel | null> => {
+    const models = parseModelsJson(row.models_json)
+    const model = pickModelFromList(models, modelId, row.default_model_id)
+    if (!model) return null
+    const apiKey = await decryptApiKey(options.secret, row.id, row.api_key_enc, options.hkdfInfo)
+    return {
+      keyId: row.id,
+      providerId: row.provider_id,
+      baseUrl: row.base_url_override || row.provider_base_url,
+      apiKey,
+      model: model.id,
+      protocol: model.protocol ?? row.default_protocol,
+    }
+  }
+
+  const resolveModelByKey = async (
+    keyId: string,
+    modelId?: string,
+    scope?: AiProviderScope,
+  ): Promise<ResolvedAiModel | null> => {
+    const row = await getVisibleKey(keyId, scope)
+    if (!row) return null
+    return resolveFromRow(row, modelId)
+  }
+
+  const resolveDefaultModel = async (scope?: AiProviderScope): Promise<ResolvedAiModel | null> => {
+    const query = scope?.actorId
+      ? db
+          .prepare(
+            `SELECT k.id, k.provider_id, k.label, k.api_key_enc, k.api_key_hint, k.default_protocol,
+                    k.base_url_override, k.models_json, k.is_default, k.default_model_id, k.created_at, k.updated_at,
+                    p.base_url AS provider_base_url, p.visibility AS provider_visibility, p.created_by AS provider_created_by
+             FROM ai_provider_keys k
+             INNER JOIN ai_providers p ON p.id = k.provider_id
+             WHERE p.visibility = 'team' OR p.created_by = ?1
+             ORDER BY k.is_default DESC, k.updated_at DESC, k.id ASC`,
+          )
+          .bind(scope.actorId)
+      : db.prepare(
+          `SELECT k.id, k.provider_id, k.label, k.api_key_enc, k.api_key_hint, k.default_protocol,
+                  k.base_url_override, k.models_json, k.is_default, k.default_model_id, k.created_at, k.updated_at,
+                  p.base_url AS provider_base_url, p.visibility AS provider_visibility, p.created_by AS provider_created_by
+           FROM ai_provider_keys k
+           INNER JOIN ai_providers p ON p.id = k.provider_id
+           WHERE p.visibility = 'team'
+           ORDER BY k.is_default DESC, k.updated_at DESC, k.id ASC`,
+        )
+    const rows = (await query.all<KeyJoinRow>()).results ?? []
+    for (const row of rows) {
+      const resolved = await resolveFromRow(row)
+      if (resolved) return resolved
+    }
+    return null
+  }
+
+  const resolveModelForFeature = async (
+    feature: string,
+    scope?: AiProviderScope,
+  ): Promise<ResolvedAiModel | null> => {
+    const route = await db
+      .prepare('SELECT feature, key_id, model_id, updated_at FROM ai_feature_routes WHERE feature = ?1')
+      .bind(feature)
+      .first<RouteRow>()
+    if (route?.key_id) {
+      const targeted = await resolveModelByKey(route.key_id, route.model_id ?? undefined, scope)
+      if (targeted) return targeted
+      const keyFallback = await resolveModelByKey(route.key_id, undefined, scope)
+      if (keyFallback) return keyFallback
+    }
+    return resolveDefaultModel(scope)
+  }
+
+  const testKey = async (
+    keyId: string,
+    modelId?: string,
+    scope?: AiProviderScope,
+    fetcher?: typeof fetch,
+  ): Promise<AiTestKeyResult> => {
+    const resolved = await resolveModelByKey(keyId, modelId, scope)
+    if (!resolved) throw new AiProviderError(404, 'NOT_FOUND', '密钥或模型不存在。')
+    return testModelKey({
+      baseUrl: resolved.baseUrl,
+      apiKey: resolved.apiKey,
+      model: resolved.model,
+      protocol: resolved.protocol,
+      allowLocal: options.allowLocal,
+      allowedHosts: options.allowedHosts,
+      fetcher,
+    })
+  }
+
+  return {
+    listProviders,
+    createProvider,
+    updateProvider,
+    deleteProvider,
+    createKey,
+    updateKey,
+    deleteKey,
+    listRoutes,
+    setRoute,
+    deleteRoute,
+    resolveModelByKey,
+    resolveModelForFeature,
+    testKey,
+  }
+}
+
+export type D1AiProviderStore = ReturnType<typeof createD1AiProviderStore>
