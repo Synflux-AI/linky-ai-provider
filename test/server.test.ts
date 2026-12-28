@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'bun:test'
 import {
   decryptApiKey,
+  discoverModels,
   encryptApiKey,
   invokeModel,
   testModelKey,
@@ -368,5 +369,214 @@ describe('invokeModel and testModelKey', () => {
     expect(paddedProbe.ok).toBe(false)
     expect(paddedProbe.message).not.toContain('sk-padded-secret')
     expect(paddedProbe.message).toContain('[REDACTED]')
+  })
+})
+
+describe('discoverModels', () => {
+  it('fetches OpenAI data[] & models[] fallback, deduplicates, filters, sorts, caps at 500, and infers differing protocol only', async () => {
+    const captured: Array<{ url: string; auth: string | null; redirect?: RequestRedirect }> = []
+    const openaiFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const headers = new Headers(init?.headers)
+      captured.push({ url: String(input), auth: headers.get('authorization'), redirect: init?.redirect })
+      return Response.json({
+        data: [
+          { id: 'gpt-4.1' },
+          { id: 'gpt-4.1' },
+          { id: '' },
+          { id: 'x'.repeat(257) },
+          { id: 'claude-sonnet-4-5', display_name: 'Claude Sonnet' },
+          { id: 'gemini-2.5-flash' },
+          { id: 'deepseek-chat' },
+        ],
+      })
+    }) as unknown as typeof fetch
+
+    const models = await discoverModels({
+      baseUrl: 'https://api.openai.com/v1/',
+      apiKey: 'sk-disc-openai',
+      protocol: 'openai_responses',
+      fetcher: openaiFetch,
+    })
+    expect(captured[0]).toEqual({
+      url: 'https://api.openai.com/v1/models',
+      auth: 'Bearer sk-disc-openai',
+      redirect: 'manual',
+    })
+    expect(models).toEqual([
+      { id: 'claude-sonnet-4-5', label: 'Claude Sonnet', protocol: 'anthropic_messages' },
+      { id: 'deepseek-chat' },
+      { id: 'gemini-2.5-flash', protocol: 'gemini_v1beta' },
+      { id: 'gpt-4.1' },
+    ])
+
+    // models[] fallback + 500 cap
+    const manyFetch = (async () =>
+      Response.json({
+        models: Array.from({ length: 520 }, (_, i) => ({
+          id: `model-${String(i).padStart(4, '0')}`,
+        })),
+      })) as unknown as typeof fetch
+    const capped = await discoverModels({
+      baseUrl: 'https://api.openai.com',
+      apiKey: 'sk-disc-cap',
+      protocol: 'openai_chat',
+      fetcher: manyFetch,
+    })
+    expect(capped.length).toBe(500)
+    expect(capped[0]?.id).toBe('model-0000')
+    expect(capped[499]?.id).toBe('model-0499')
+  })
+
+  it('supports Anthropic x-api-key header and retries once with Bearer on 401/403', async () => {
+    const attempts: Array<{ xApiKey: string | null; version: string | null; auth: string | null }> = []
+    const fallbackFetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      const headers = new Headers(init?.headers)
+      attempts.push({
+        xApiKey: headers.get('x-api-key'),
+        version: headers.get('anthropic-version'),
+        auth: headers.get('authorization'),
+      })
+      if (attempts.length === 1) {
+        return new Response('unauthorized', { status: 401 })
+      }
+      return Response.json({
+        data: [
+          { id: 'claude-haiku-4-5', display_name: 'Claude Haiku 4.5' },
+          { id: 'gpt-4.1' },
+        ],
+      })
+    }) as unknown as typeof fetch
+
+    const res = await discoverModels({
+      baseUrl: 'https://api.linkyrouter.ai/v1',
+      apiKey: 'sk-agg-1234',
+      protocol: 'anthropic_messages',
+      fetcher: fallbackFetch,
+    })
+    expect(attempts).toEqual([
+      { xApiKey: 'sk-agg-1234', version: '2023-06-01', auth: null },
+      { xApiKey: null, version: null, auth: 'Bearer sk-agg-1234' },
+    ])
+    expect(res).toEqual([
+      { id: 'claude-haiku-4-5', label: 'Claude Haiku 4.5' },
+      { id: 'gpt-4.1', protocol: 'openai_responses' },
+    ])
+
+    // 403 also retries once with Bearer
+    let count403 = 0
+    const forbiddenRetry = (async () => {
+      count403 += 1
+      if (count403 === 1) return new Response('forbidden', { status: 403 })
+      return new Response('still forbidden', { status: 403 })
+    }) as unknown as typeof fetch
+    await expect(
+      discoverModels({
+        baseUrl: 'https://api.anthropic.com',
+        apiKey: 'sk-anth-403',
+        protocol: 'anthropic_messages',
+        fetcher: forbiddenRetry,
+      }),
+    ).rejects.toThrow(/403/)
+    expect(count403).toBe(2)
+  })
+
+  it('supports Gemini v1beta with header auth only and strips models/ prefix', async () => {
+    let seenUrl = ''
+    const seenHeaderRef = { value: null as string | null }
+    const geminiFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      seenUrl = String(input)
+      seenHeaderRef.value = new Headers(init?.headers).get('x-goog-api-key')
+      return Response.json({
+        models: [
+          { name: 'models/gemini-2.5-pro', displayName: 'Gemini 2.5 Pro' },
+          { name: 'models/gemini-2.5-flash', displayName: 'Gemini 2.5 Flash' },
+        ],
+      })
+    }) as unknown as typeof fetch
+
+    const res = await discoverModels({
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      apiKey: 'AIzaSecretNeverInUrl',
+      protocol: 'gemini_v1beta',
+      fetcher: geminiFetch,
+    })
+    expect(seenUrl).toBe('https://generativelanguage.googleapis.com/v1beta/models')
+    expect(seenUrl).not.toContain('AIzaSecretNeverInUrl')
+    expect(seenHeaderRef.value).toBe('AIzaSecretNeverInUrl')
+    expect(res).toEqual([
+      { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash' },
+      { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
+    ])
+  })
+
+  it('enforces SSRF, redirect rejection, null JSON guard, and padded secret redaction', async () => {
+    await expect(
+      discoverModels({
+        baseUrl: 'http://169.254.169.254',
+        apiKey: 'sk-ssrf-blocked',
+        protocol: 'openai_chat',
+      }),
+    ).rejects.toThrow()
+
+    const redirectFetch = (async () =>
+      new Response(null, { status: 302, headers: { Location: 'https://evil.example.com' } })) as unknown as typeof fetch
+    await expect(
+      discoverModels({
+        baseUrl: 'https://api.openai.com',
+        apiKey: 'sk-redir-check',
+        protocol: 'openai_chat',
+        fetcher: redirectFetch,
+      }),
+    ).rejects.toThrow(/302/)
+
+    const opaqueFetch = (async () => ({
+      type: 'opaqueredirect',
+      status: 0,
+      ok: false,
+      body: null,
+    })) as unknown as typeof fetch
+    await expect(
+      discoverModels({
+        baseUrl: 'https://api.openai.com',
+        apiKey: 'sk-opaque-check',
+        protocol: 'openai_chat',
+        fetcher: opaqueFetch,
+      }),
+    ).rejects.toThrow(/重定向/)
+
+    for (const badBody of ['null', '123', '"text"', '[]', 'not-json']) {
+      const badFetch = (async () =>
+        new Response(badBody, { status: 200, headers: { 'Content-Type': 'application/json' } })) as unknown as typeof fetch
+      await expect(
+        discoverModels({
+          baseUrl: 'https://api.openai.com',
+          apiKey: 'sk-bad-json',
+          protocol: 'openai_chat',
+          fetcher: badFetch,
+        }),
+      ).rejects.toThrow()
+    }
+
+    const leakErrFetch = (async () => {
+      throw new Error('upstream boom for sk-padded-disc-secret')
+    }) as unknown as typeof fetch
+    await expect(
+      discoverModels({
+        baseUrl: 'https://api.openai.com',
+        apiKey: '  sk-padded-disc-secret  ',
+        protocol: 'openai_chat',
+        fetcher: leakErrFetch,
+      }),
+    ).rejects.toThrow(/\[REDACTED\]/)
+    try {
+      await discoverModels({
+        baseUrl: 'https://api.openai.com',
+        apiKey: '  sk-padded-disc-secret  ',
+        protocol: 'openai_chat',
+        fetcher: leakErrFetch,
+      })
+    } catch (err) {
+      expect(String(err)).not.toContain('sk-padded-disc-secret')
+    }
   })
 })

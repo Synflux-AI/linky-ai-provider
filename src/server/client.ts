@@ -1,4 +1,10 @@
-import { isAiProtocol, type AiProtocol, type AiTestKeyResult } from '../core/index.js'
+import {
+  inferProtocolForModel,
+  isAiProtocol,
+  type AiModelEntry,
+  type AiProtocol,
+  type AiTestKeyResult,
+} from '../core/index.js'
 import { validateProviderUrl } from './ssrf.js'
 
 export interface ChatMessage {
@@ -40,9 +46,23 @@ export interface TestModelKeyOptions {
   allowedHosts?: readonly string[]
 }
 
+export interface DiscoverModelsOptions {
+  baseUrl: string
+  apiKey: string
+  protocol?: AiProtocol
+  timeoutMs?: number
+  fetcher?: typeof fetch
+  allowLocal?: boolean
+  allowedHosts?: readonly string[]
+}
+
 function redactSecret(message: string, secret: string): string {
   if (!secret) return message
   return message.split(secret).join('[REDACTED]')
+}
+
+function redactApiKey(message: string, rawKey: string): string {
+  return redactSecret(redactSecret(message, rawKey.trim()), rawKey)
 }
 
 function joinParts(parts?: ReadonlyArray<{ text?: string }>): string {
@@ -262,6 +282,136 @@ export async function invokeModel(options: InvokeModelOptions): Promise<InvokeMo
   return usage ? { text, usage, rawStatus: response.status } : { text, rawStatus: response.status }
 }
 
+export async function discoverModels(options: DiscoverModelsOptions): Promise<AiModelEntry[]> {
+  const apiKey = options.apiKey.trim()
+  if (!apiKey) throw new Error('API Key 不能为空。')
+  if (options.protocol !== undefined && !isAiProtocol(options.protocol)) {
+    throw new Error('模型协议不受支持。')
+  }
+  const defaultProtocol: AiProtocol = options.protocol ?? 'openai_chat'
+
+  const validated = validateProviderUrl(options.baseUrl, {
+    allowLocal: options.allowLocal,
+    allowedHosts: options.allowedHosts,
+  })
+  if (!validated.ok) throw new Error(validated.error)
+
+  const root = validated.normalizedUrl.replace(/\/v1(?:beta)?$/i, '')
+  const fetcher = options.fetcher ?? fetch
+  const timeoutMs = options.timeoutMs ?? 15000
+
+  const sendGet = async (url: string, headers: Headers): Promise<Response> => {
+    try {
+      return await fetcher(url, {
+        method: 'GET',
+        headers,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+    } catch (err) {
+      const detail = err instanceof Error ? redactApiKey(err.message, options.apiKey) : '网络异常'
+      throw new Error(`拉取模型失败：${detail}`)
+    }
+  }
+
+  let response: Response
+  if (defaultProtocol === 'gemini_v1beta') {
+    const headers = new Headers({ 'x-goog-api-key': apiKey })
+    response = await sendGet(`${root}/v1beta/models`, headers)
+  } else if (defaultProtocol === 'anthropic_messages') {
+    const headers = new Headers({
+      'x-api-key': apiKey,
+      'anthropic-version': '2023-06-01',
+    })
+    response = await sendGet(`${root}/v1/models`, headers)
+    if (response.status === 401 || response.status === 403) {
+      await response.body?.cancel().catch(() => {})
+      const bearerHeaders = new Headers({ Authorization: `Bearer ${apiKey}` })
+      response = await sendGet(`${root}/v1/models`, bearerHeaders)
+    }
+  } else {
+    const headers = new Headers({ Authorization: `Bearer ${apiKey}` })
+    response = await sendGet(`${root}/v1/models`, headers)
+  }
+
+  if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+    await response.body?.cancel().catch(() => {})
+    throw new Error(`拉取模型被重定向拦截 (${response.status})。`)
+  }
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {})
+    throw new Error(`拉取模型失败 (${response.status})。`)
+  }
+
+  let parsedJson: unknown
+  try {
+    parsedJson = await response.json()
+  } catch {
+    throw new Error('模型列表响应不是合法 JSON。')
+  }
+  if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) {
+    throw new Error('模型列表响应格式无效。')
+  }
+  const data = parsedJson as Record<string, unknown>
+  const rawList =
+    defaultProtocol === 'gemini_v1beta'
+      ? Array.isArray(data.models)
+        ? data.models
+        : []
+      : Array.isArray(data.data)
+        ? data.data
+        : Array.isArray(data.models)
+          ? data.models
+          : []
+
+  const deduped = new Map<string, AiModelEntry>()
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const record = item as Record<string, unknown>
+    let rawId = ''
+    let rawLabel = ''
+    if (defaultProtocol === 'gemini_v1beta') {
+      const name = typeof record.name === 'string' ? record.name : typeof record.id === 'string' ? record.id : ''
+      rawId = name.trim().replace(/^models\//i, '')
+      rawLabel = typeof record.displayName === 'string' ? record.displayName : ''
+    } else if (defaultProtocol === 'anthropic_messages') {
+      rawId = typeof record.id === 'string' ? record.id.trim() : ''
+      rawLabel =
+        typeof record.display_name === 'string'
+          ? record.display_name
+          : typeof record.label === 'string'
+            ? record.label
+            : ''
+    } else {
+      const id =
+        typeof record.id === 'string'
+          ? record.id
+          : typeof record.name === 'string'
+            ? record.name.trim().replace(/^models\//i, '')
+            : ''
+      rawId = id.trim()
+      rawLabel =
+        typeof record.display_name === 'string'
+          ? record.display_name
+          : typeof record.displayName === 'string'
+            ? record.displayName
+            : ''
+    }
+
+    if (!rawId || rawId.length > 256 || rawId.includes(apiKey) || deduped.has(rawId)) continue
+
+    const entry: AiModelEntry = { id: rawId }
+    const cleanLabel = rawLabel.trim().slice(0, 128)
+    if (cleanLabel && !cleanLabel.includes(apiKey)) entry.label = cleanLabel
+
+    const inferred = inferProtocolForModel(rawId, defaultProtocol)
+    if (inferred !== defaultProtocol) entry.protocol = inferred
+    deduped.set(rawId, entry)
+  }
+
+  return [...deduped.values()].sort((a, b) => a.id.localeCompare(b.id)).slice(0, 500)
+}
+
 export async function testModelKey(options: TestModelKeyOptions): Promise<AiTestKeyResult> {
   const start = Date.now()
   try {
@@ -280,9 +430,7 @@ export async function testModelKey(options: TestModelKeyOptions): Promise<AiTest
       message: '连接成功',
     }
   } catch (err) {
-    const cleanKey = options.apiKey.trim()
-    const rawMsg =
-      err instanceof Error ? redactSecret(redactSecret(err.message, cleanKey), options.apiKey) : ''
+    const rawMsg = err instanceof Error ? redactApiKey(err.message, options.apiKey) : ''
     return {
       ok: false,
       model: options.model,

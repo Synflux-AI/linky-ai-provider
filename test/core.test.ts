@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'bun:test'
 import {
   AI_PROTOCOL_LABELS,
+  AI_PROTOCOL_SHORT_LABELS,
   AI_PROTOCOLS,
   PROVIDER_PRESETS,
   buildModelChoices,
   createHttpAiProviderClient,
   formatModelChoiceValue,
+  inferProtocolForModel,
   maskApiKey,
   normalizeBaseUrl,
   parseModelChoiceValue,
@@ -80,7 +82,14 @@ describe('core constants and presets', () => {
     ])
     for (const protocol of AI_PROTOCOLS) {
       expect(AI_PROTOCOL_LABELS[protocol].length).toBeGreaterThan(0)
+      expect(AI_PROTOCOL_SHORT_LABELS[protocol].length).toBeGreaterThan(0)
     }
+    expect(AI_PROTOCOL_SHORT_LABELS).toEqual({
+      openai_responses: 'Responses',
+      anthropic_messages: 'Messages',
+      gemini_v1beta: 'Gemini',
+      openai_chat: 'Chat',
+    })
     expect(PROVIDER_PRESETS.linkyrouter.baseUrl).toBe('https://api.linkyrouter.ai')
     expect(PROVIDER_PRESETS.openai.baseUrl).toBe('https://api.openai.com')
     expect(PROVIDER_PRESETS.anthropic.baseUrl).toBe('https://api.anthropic.com')
@@ -124,6 +133,64 @@ describe('core helpers', () => {
     expect(() => validateModelsInput(tooMany)).toThrow()
   })
 
+  it('infers protocol for common model IDs with org/ stripping and fallback', () => {
+    expect(inferProtocolForModel('claude-sonnet-4-5')).toBe('anthropic_messages')
+    expect(inferProtocolForModel('anthropic/CLAUDE-3-7-Sonnet')).toBe('anthropic_messages')
+    expect(inferProtocolForModel('gemini-2.5-pro')).toBe('gemini_v1beta')
+    expect(inferProtocolForModel('google/gemini-2.5-flash')).toBe('gemini_v1beta')
+    expect(inferProtocolForModel('gpt-4.1-mini')).toBe('openai_responses')
+    expect(inferProtocolForModel('openai/GPT-5')).toBe('openai_responses')
+    expect(inferProtocolForModel('o1-mini')).toBe('openai_responses')
+    expect(inferProtocolForModel('o3')).toBe('openai_responses')
+    expect(inferProtocolForModel('o4-mini')).toBe('openai_responses')
+    expect(inferProtocolForModel('codex-mini-latest')).toBe('openai_responses')
+    expect(inferProtocolForModel('deepseek-chat')).toBe('openai_chat')
+    expect(inferProtocolForModel('custom-model', 'anthropic_messages')).toBe('anthropic_messages')
+    expect(inferProtocolForModel('   ', 'gemini_v1beta')).toBe('gemini_v1beta')
+    expect(inferProtocolForModel('org/', 'openai_chat')).toBe('openai_chat')
+  })
+
+  it('builds context-aware compact model choice labels for all 4 cardinality cases', () => {
+    const baseKey = sampleProviders[0]!.keys[0]!
+    const singleP = {
+      ...sampleProviders[0]!,
+      keys: [{ ...baseKey, models: [{ id: 'gpt-4.1', label: 'GPT-4.1' }] }],
+    }
+    const c1 = buildModelChoices([singleP])
+    expect(c1[0]?.label).toBe('GPT-4.1 · Responses')
+
+    const cMultiP = buildModelChoices([
+      singleP,
+      { ...sampleProviders[1]!, keys: [sampleProviders[1]!.keys[0]!] },
+    ])
+    expect(cMultiP.find((c) => c.modelId === 'gpt-4.1')?.label).toBe('GPT-4.1 · OpenAI · Responses')
+    expect(cMultiP.find((c) => c.modelId === 'gemini-2.5-flash')?.label).toBe(
+      'Gemini Flash · Gemini · Gemini',
+    )
+
+    const singlePMultiK = {
+      ...sampleProviders[0]!,
+      keys: [
+        { ...baseKey, id: 'k1', label: 'Main', models: [{ id: 'gpt-4.1', label: 'GPT-4.1' }] },
+        {
+          ...baseKey,
+          id: 'k2',
+          label: 'Backup',
+          is_default: false,
+          models: [{ id: 'claude-sonnet-4-5', label: 'Claude', protocol: 'anthropic_messages' as const }],
+        },
+      ],
+    }
+    const cMultiK = buildModelChoices([singlePMultiK])
+    expect(cMultiK.find((c) => c.keyId === 'k1')?.label).toBe('GPT-4.1 · Main · Responses')
+    expect(cMultiK.find((c) => c.keyId === 'k2')?.label).toBe('Claude · Backup · Messages')
+
+    const cBoth = buildModelChoices([singlePMultiK, sampleProviders[1]!])
+    expect(cBoth.find((c) => c.keyId === 'k1')?.label).toBe('GPT-4.1 · OpenAI / Main · Responses')
+    expect(cBoth.find((c) => c.keyId === 'k2')?.label).toBe('Claude · OpenAI / Backup · Messages')
+    expect(cBoth.find((c) => c.providerId === 'p2')?.label).toBe('Gemini Flash · Gemini · Gemini')
+  })
+
   it('builds sorted model choices and parses choice values', () => {
     const choices = buildModelChoices(sampleProviders)
     expect(choices.length).toBe(3)
@@ -161,17 +228,34 @@ describe('core helpers', () => {
   })
 
   it('calls REST endpoints via createHttpAiProviderClient', async () => {
-    const calls: Array<{ url: string; method: string }> = []
+    const calls: Array<{ url: string; method: string; body?: unknown }> = []
     const fetcher = (async (input: string | URL | Request, init?: RequestInit) => {
-      calls.push({ url: String(input), method: init?.method ?? 'GET' })
-      if (String(input).endsWith('/providers') && (!init?.method || init.method === 'GET')) {
+      const url = String(input)
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined
+      calls.push({ url, method: init?.method ?? 'GET', body })
+      if (url.endsWith('/providers') && (!init?.method || init.method === 'GET')) {
         return Response.json({ providers: sampleProviders })
       }
-      if (String(input).endsWith('/routes') && (!init?.method || init.method === 'GET')) {
+      if (url.endsWith('/providers') && init?.method === 'POST') {
+        return Response.json({ id: 'p-new', key_id: 'k-init' }, { status: 201 })
+      }
+      if (url.endsWith('/routes') && (!init?.method || init.method === 'GET')) {
         return Response.json({ routes: [] })
       }
-      if (String(input).endsWith('/providers/p1/keys')) {
+      if (url.endsWith('/providers/p1/keys')) {
         return Response.json({ id: 'k-new' }, { status: 201 })
+      }
+      if (url.endsWith('/models/discover')) {
+        return Response.json({ models: [{ id: 'gpt-4.1' }] })
+      }
+      if (url.endsWith('/test')) {
+        return Response.json({
+          ok: true,
+          model: 'gpt-4.1',
+          protocol: 'openai_responses',
+          latencyMs: 55,
+          message: '连接成功',
+        })
       }
       return Response.json({ error: 'Boom' }, { status: 400 })
     }) as unknown as typeof fetch
@@ -180,15 +264,40 @@ describe('core helpers', () => {
     expect((await client.listProviders()).length).toBe(2)
     expect(await client.listRoutes()).toEqual([])
     expect(
+      await client.createProvider({
+        name: 'LinkyRouter',
+        preset: 'linkyrouter',
+        base_url: 'https://api.linkyrouter.ai',
+        initial_key: {
+          api_key: 'sk-init-123456',
+          default_protocol: 'openai_responses',
+          models: [{ id: 'gpt-4.1' }],
+        },
+      }),
+    ).toEqual({ id: 'p-new', key_id: 'k-init' })
+    expect(
       await client.createKey('p1', {
-        label: 'Test',
         api_key: 'sk-test-123456',
         default_protocol: 'openai_responses',
         models: [{ id: 'gpt-4.1' }],
       }),
     ).toEqual({ id: 'k-new' })
+    expect(
+      await client.discoverModels({ base_url: 'https://api.openai.com', api_key: 'sk-disc-1234' }),
+    ).toEqual({ models: [{ id: 'gpt-4.1' }] })
+    expect(
+      await client.testConnection({
+        base_url: 'https://api.openai.com',
+        api_key: 'sk-test-1234',
+        model: 'gpt-4.1',
+        protocol: 'openai_responses',
+      }),
+    ).toMatchObject({ ok: true, model: 'gpt-4.1' })
     await expect(client.deleteKey('k-missing')).rejects.toThrow('Boom')
-    expect(calls[0]).toEqual({ url: '/api/ai/providers', method: 'GET' })
-    expect(calls[2]).toEqual({ url: '/api/ai/providers/p1/keys', method: 'POST' })
+    expect(calls[0]).toMatchObject({ url: '/api/ai/providers', method: 'GET' })
+    expect(calls[2]).toMatchObject({ url: '/api/ai/providers', method: 'POST' })
+    expect(calls[3]).toMatchObject({ url: '/api/ai/providers/p1/keys', method: 'POST' })
+    expect(calls[4]).toMatchObject({ url: '/api/ai/models/discover', method: 'POST' })
+    expect(calls[5]).toMatchObject({ url: '/api/ai/test', method: 'POST' })
   })
 })

@@ -395,4 +395,282 @@ describe('handleAiProviderRequest', () => {
 
     sqlite.close()
   })
+
+  it('supports atomic createProvider initial_key with rollback and optional key label defaults', async () => {
+    const { db, sqlite } = createSqliteD1Shim()
+    await db.exec!(AI_PROVIDER_D1_SCHEMA_SQL)
+    const store = createD1AiProviderStore(db, { secret: TEST_SECRET })
+
+    // Invalid initial_key leaves 0 provider rows
+    await expect(
+      store.createProvider(
+        {
+          name: 'Broken',
+          preset: 'linkyrouter',
+          base_url: 'https://api.linkyrouter.ai',
+          initial_key: {
+            api_key: 'short',
+            default_protocol: 'openai_responses',
+            models: [{ id: 'gpt-4.1' }],
+          },
+        },
+        { actorId: 'alice' },
+      ),
+    ).rejects.toMatchObject({ status: 400, code: 'VALIDATION_ERROR' })
+    expect((await store.listProviders({ actorId: 'alice' })).length).toBe(0)
+
+    await expect(
+      store.createProvider(
+        {
+          name: 'NoModels',
+          preset: 'linkyrouter',
+          base_url: 'https://api.linkyrouter.ai',
+          initial_key: {
+            api_key: 'sk-valid-key-123456',
+            default_protocol: 'openai_responses',
+            models: [],
+          },
+        },
+        { actorId: 'alice' },
+      ),
+    ).rejects.toMatchObject({ status: 400, code: 'VALIDATION_ERROR' })
+    expect((await store.listProviders({ actorId: 'alice' })).length).toBe(0)
+
+    // Simulated DB failure on key insert rolls back provider row
+    const flakyDb: D1DatabaseLike = {
+      prepare(query: string) {
+        const base = db.prepare(query)
+        if (query.includes('INSERT INTO ai_provider_keys')) {
+          const failing: D1PreparedStatementLike = {
+            bind() { return failing },
+            first: () => Promise.reject(new Error('disk full')),
+            all: () => Promise.reject(new Error('disk full')),
+            run: () => Promise.reject(new Error('disk full')),
+          }
+          return failing
+        }
+        return base
+      },
+    }
+    const flakyStore = createD1AiProviderStore(flakyDb, { secret: TEST_SECRET })
+    await expect(
+      flakyStore.createProvider(
+        {
+          name: 'RollbackMe',
+          preset: 'openai',
+          base_url: 'https://api.openai.com',
+          initial_key: {
+            api_key: 'sk-valid-rollback-123',
+            default_protocol: 'openai_responses',
+            models: [{ id: 'gpt-4.1' }],
+          },
+        },
+        { actorId: 'alice' },
+      ),
+    ).rejects.toThrow('disk full')
+    expect((await store.listProviders({ actorId: 'alice' })).length).toBe(0)
+
+    // Atomic success with omitted label -> '默认密钥'
+    const created = await store.createProvider(
+      {
+        name: 'LinkyRouter',
+        preset: 'linkyrouter',
+        base_url: 'https://api.linkyrouter.ai',
+        initial_key: {
+          api_key: 'sk-atomic-key-123456',
+          default_protocol: 'openai_responses',
+          models: [{ id: 'gpt-4.1' }],
+          is_default: true,
+        },
+      },
+      { actorId: 'alice' },
+    )
+    expect(created.id.length).toBeGreaterThan(0)
+    expect(created.key_id?.length).toBeGreaterThan(0)
+
+    // Second key with omitted label -> '密钥 2'
+    await store.createKey(
+      created.id,
+      {
+        api_key: 'sk-second-key-123456',
+        default_protocol: 'openai_responses',
+        models: [{ id: 'gpt-4.1-mini' }],
+      },
+      { actorId: 'alice' },
+    )
+    const listed = await store.listProviders({ actorId: 'alice' })
+    expect(listed[0]?.keys.map((k) => k.label)).toEqual(['默认密钥', '密钥 2'])
+
+    sqlite.close()
+  })
+
+  it('enforces authz, private isolation, and SSRF on POST /models/discover and POST /test', async () => {
+    const { db, sqlite } = createSqliteD1Shim()
+    await db.exec!(AI_PROVIDER_D1_SCHEMA_SQL)
+    const store = createD1AiProviderStore(db, { secret: TEST_SECRET })
+
+    const { id: privProviderId, key_id: privKeyId } = await store.createProvider(
+      {
+        name: 'Alice Priv',
+        preset: 'linkyrouter',
+        base_url: 'https://api.linkyrouter.ai',
+        visibility: 'private',
+        initial_key: {
+          api_key: 'sk-alice-priv-discover-1',
+          default_protocol: 'openai_responses',
+          models: [{ id: 'gpt-4.1' }],
+          is_default: true,
+        },
+      },
+      { actorId: 'alice' },
+    )
+    expect(privProviderId).toBeTruthy()
+    expect(privKeyId).toBeTruthy()
+
+    // Non-manager gets 403 on both routes
+    const discForbidden = await handleAiProviderRequest(
+      new Request('https://app.example.com/api/ai/models/discover', {
+        method: 'POST',
+        body: JSON.stringify({ api_key: 'sk-raw-123456', base_url: 'https://api.openai.com' }),
+      }),
+      store,
+      { canManage: false, actorId: 'bob', basePath: '/api/ai' },
+    )
+    expect(discForbidden?.status).toBe(403)
+    expect(discForbidden?.headers.get('cache-control')).toBe('no-store')
+
+    const testForbidden = await handleAiProviderRequest(
+      new Request('https://app.example.com/api/ai/test', {
+        method: 'POST',
+        body: JSON.stringify({ api_key: 'sk-raw-123456', base_url: 'https://api.openai.com', model: 'gpt-4.1' }),
+      }),
+      store,
+      { canManage: false, actorId: 'bob', basePath: '/api/ai' },
+    )
+    expect(testForbidden?.status).toBe(403)
+    expect(testForbidden?.headers.get('cache-control')).toBe('no-store')
+
+    // Foreign private key_id returns 404 for Bob
+    const discForeign = await handleAiProviderRequest(
+      new Request('https://app.example.com/api/ai/models/discover', {
+        method: 'POST',
+        body: JSON.stringify({ key_id: privKeyId }),
+      }),
+      store,
+      { canManage: true, actorId: 'bob', basePath: '/api/ai' },
+    )
+    expect(discForeign?.status).toBe(404)
+
+    const testForeign = await handleAiProviderRequest(
+      new Request('https://app.example.com/api/ai/test', {
+        method: 'POST',
+        body: JSON.stringify({ key_id: privKeyId }),
+      }),
+      store,
+      { canManage: true, actorId: 'bob', basePath: '/api/ai' },
+    )
+    expect(testForeign?.status).toBe(404)
+
+    // Raw unsaved credentials work without persisting & enforce SSRF
+    const rawSsrf = await handleAiProviderRequest(
+      new Request('https://app.example.com/api/ai/models/discover', {
+        method: 'POST',
+        body: JSON.stringify({ api_key: 'sk-raw-123456', base_url: 'http://127.0.0.1:8787' }),
+      }),
+      store,
+      { canManage: true, actorId: 'bob', basePath: '/api/ai' },
+    )
+    expect(rawSsrf?.status).toBe(400)
+
+    const rawDisc = await handleAiProviderRequest(
+      new Request('https://app.example.com/api/ai/models/discover', {
+        method: 'POST',
+        body: JSON.stringify({
+          api_key: 'sk-unsaved-123456',
+          base_url: 'https://api.openai.com',
+          protocol: 'openai_responses',
+        }),
+      }),
+      store,
+      {
+        canManage: true,
+        actorId: 'bob',
+        basePath: '/api/ai',
+        fetcher: (async () => Response.json({ data: [{ id: 'gpt-4.1' }] })) as unknown as typeof fetch,
+      },
+    )
+    expect(rawDisc?.status).toBe(200)
+    expect(rawDisc?.headers.get('cache-control')).toBe('no-store')
+    expect(await rawDisc!.json()).toEqual({ models: [{ id: 'gpt-4.1' }] })
+    expect((await store.listProviders({ actorId: 'bob' })).length).toBe(0)
+
+    // Owner can discover and test with saved key_id without raw api_key and with override URL/protocol/model
+    const captured = { url: '', auth: null as string | null }
+    const ownerDisc = await handleAiProviderRequest(
+      new Request('https://app.example.com/api/ai/models/discover', {
+        method: 'POST',
+        body: JSON.stringify({
+          key_id: privKeyId,
+          base_url: 'https://api.openai.com',
+          protocol: 'openai_responses',
+        }),
+      }),
+      store,
+      {
+        canManage: true,
+        actorId: 'alice',
+        basePath: '/api/ai',
+        fetcher: (async (input: string | URL | Request, init?: RequestInit) => {
+          captured.url = String(input)
+          captured.auth = new Headers(init?.headers).get('authorization')
+          return Response.json({ data: [{ id: 'claude-sonnet-4-5' }] })
+        }) as unknown as typeof fetch,
+      },
+    )
+    expect(ownerDisc?.status).toBe(200)
+    expect(captured.url).toBe('https://api.openai.com/v1/models')
+    expect(captured.auth).toBe('Bearer sk-alice-priv-discover-1')
+
+    const ownerBadOverride = await handleAiProviderRequest(
+      new Request('https://app.example.com/api/ai/test', {
+        method: 'POST',
+        body: JSON.stringify({ key_id: privKeyId, base_url: 'http://169.254.169.254' }),
+      }),
+      store,
+      { canManage: true, actorId: 'alice', basePath: '/api/ai' },
+    )
+    expect(ownerBadOverride?.status).toBe(400)
+
+    const ownerTest = await handleAiProviderRequest(
+      new Request('https://app.example.com/api/ai/test', {
+        method: 'POST',
+        body: JSON.stringify({
+          key_id: privKeyId,
+          base_url: 'https://api.anthropic.com',
+          protocol: 'anthropic_messages',
+          model: 'claude-sonnet-4-5',
+        }),
+      }),
+      store,
+      {
+        canManage: true,
+        actorId: 'alice',
+        basePath: '/api/ai',
+        fetcher: (async (input: string | URL | Request, init?: RequestInit) => {
+          expect(String(input)).toBe('https://api.anthropic.com/v1/messages')
+          expect(new Headers(init?.headers).get('x-api-key')).toBe('sk-alice-priv-discover-1')
+          return Response.json({ content: [{ text: 'OK' }] })
+        }) as unknown as typeof fetch,
+      },
+    )
+    expect(ownerTest?.status).toBe(200)
+    expect(ownerTest?.headers.get('cache-control')).toBe('no-store')
+    expect(await ownerTest!.json()).toMatchObject({
+      ok: true,
+      model: 'claude-sonnet-4-5',
+      protocol: 'anthropic_messages',
+    })
+
+    sqlite.close()
+  })
 })

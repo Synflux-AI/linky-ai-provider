@@ -1,4 +1,4 @@
-import { type AiFeatureRoute, type AiProtocol, type AiProvider, type AiProviderInput, type AiProviderKeyInput, type AiTestKeyResult } from '../core/index.js';
+import { type AiDiscoverModelsInput, type AiFeatureRoute, type AiModelEntry, type AiProtocol, type AiProvider, type AiProviderInput, type AiProviderKeyInput, type AiTestConnectionInput, type AiTestKeyResult } from '../core/index.js';
 export interface D1QueryResult<T = Record<string, unknown>> {
     results?: T[];
     success?: boolean;
@@ -44,6 +44,7 @@ export declare function createD1AiProviderStore(db: D1DatabaseLike, options: D1A
     listProviders: (scope?: AiProviderScope) => Promise<AiProvider[]>;
     createProvider: (input: AiProviderInput, scope?: AiProviderScope) => Promise<{
         id: string;
+        key_id?: string;
     }>;
     updateProvider: (id: string, input: Partial<AiProviderInput>, scope?: AiProviderScope) => Promise<{
         id: string;
@@ -70,6 +71,8 @@ export declare function createD1AiProviderStore(db: D1DatabaseLike, options: D1A
     }>;
     resolveModelByKey: (keyId: string, modelId?: string, scope?: AiProviderScope) => Promise<ResolvedAiModel | null>;
     resolveModelForFeature: (feature: string, scope?: AiProviderScope) => Promise<ResolvedAiModel | null>;
+    discoverModels: (input: AiDiscoverModelsInput, scope?: AiProviderScope, fetcher?: typeof fetch) => Promise<AiModelEntry[]>;
+    testConnection: (input: AiTestConnectionInput, scope?: AiProviderScope, fetcher?: typeof fetch) => Promise<AiTestKeyResult>;
     testKey: (keyId: string, modelId?: string, scope?: AiProviderScope, fetcher?: typeof fetch) => Promise<AiTestKeyResult>;
 };
 export type D1AiProviderStore = ReturnType<typeof createD1AiProviderStore>;

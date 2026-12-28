@@ -1,9 +1,11 @@
 import {
+  inferProtocolForModel,
   isAiProtocol,
   isProviderPresetId,
   isProviderVisibility,
   maskApiKey,
   validateModelsInput,
+  type AiDiscoverModelsInput,
   type AiFeatureRoute,
   type AiModelEntry,
   type AiProtocol,
@@ -11,12 +13,13 @@ import {
   type AiProviderInput,
   type AiProviderKey,
   type AiProviderKeyInput,
+  type AiTestConnectionInput,
   type AiTestKeyResult,
   type ProviderPresetId,
   type ProviderVisibility,
 } from '../core/index.js'
 import { decryptApiKey, encryptApiKey } from '../server/crypto.js'
-import { testModelKey } from '../server/client.js'
+import { discoverModels as serverDiscoverModels, testModelKey } from '../server/client.js'
 import { validateProviderUrl } from '../server/ssrf.js'
 
 export interface D1QueryResult<T = Record<string, unknown>> {
@@ -277,7 +280,47 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
     return [...groups.values()]
   }
 
-  const createProvider = async (input: AiProviderInput, scope?: AiProviderScope): Promise<{ id: string }> => {
+  const validateKeyPayload = (input: AiProviderKeyInput, defaultLabel: string) => {
+    let label = defaultLabel
+    if (input.label !== undefined && input.label !== null) {
+      if (typeof input.label !== 'string') {
+        throw new AiProviderError(400, 'VALIDATION_ERROR', '密钥名称必须是字符串。')
+      }
+      const trimmedLabel = input.label.trim()
+      if (trimmedLabel.length > 128) {
+        throw new AiProviderError(400, 'VALIDATION_ERROR', '密钥名称不能超过 128 个字符。')
+      }
+      if (trimmedLabel) label = trimmedLabel
+    }
+    if (!isAiProtocol(input.default_protocol)) {
+      throw new AiProviderError(400, 'VALIDATION_ERROR', '默认协议无效。')
+    }
+    const rawKey = typeof input.api_key === 'string' ? input.api_key.trim() : ''
+    if (!rawKey || !/^[!-~]{8,4096}$/.test(rawKey)) {
+      throw new AiProviderError(400, 'VALIDATION_ERROR', 'API Key 格式无效（需 8~4096 个可见 ASCII 字符）。')
+    }
+    const models = parseRequiredModels(input.models)
+    const defaultModelId = input.default_model_id ?? models[0]?.id ?? null
+    if (defaultModelId !== null && !models.some((item) => item.id === defaultModelId)) {
+      throw new AiProviderError(400, 'VALIDATION_ERROR', '默认模型必须存在于模型列表中。')
+    }
+    const baseUrlOverride = parseOptionalUrlOverride(input.base_url_override)
+    const isDefault = input.is_default === true ? 1 : 0
+    return {
+      label,
+      defaultProtocol: input.default_protocol,
+      rawKey,
+      models,
+      defaultModelId,
+      baseUrlOverride,
+      isDefault,
+    }
+  }
+
+  const createProvider = async (
+    input: AiProviderInput,
+    scope?: AiProviderScope,
+  ): Promise<{ id: string; key_id?: string }> => {
     const name = requiredText(input.name, '供应商名称')
     const preset = input.preset ?? 'custom'
     if (!isProviderPresetId(preset)) {
@@ -292,6 +335,39 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
       throw new AiProviderError(400, 'VALIDATION_ERROR', '创建私有供应商必须提供操作者身份。')
     }
     const baseUrl = validateUrl(requiredText(input.base_url, 'Base URL', 2048))
+
+    let preparedKey: {
+      id: string
+      label: string
+      encrypted: string
+      hint: string
+      defaultProtocol: AiProtocol
+      baseUrlOverride: string | null
+      models: AiModelEntry[]
+      isDefault: number
+      defaultModelId: string | null
+    } | null = null
+
+    if (input.initial_key !== undefined && input.initial_key !== null) {
+      if (typeof input.initial_key !== 'object' || Array.isArray(input.initial_key)) {
+        throw new AiProviderError(400, 'VALIDATION_ERROR', '初始密钥格式无效。')
+      }
+      const validatedKey = validateKeyPayload(input.initial_key, '默认密钥')
+      const keyId = crypto.randomUUID()
+      const encrypted = await encryptApiKey(options.secret, keyId, validatedKey.rawKey, options.hkdfInfo)
+      preparedKey = {
+        id: keyId,
+        label: validatedKey.label,
+        encrypted,
+        hint: maskApiKey(validatedKey.rawKey),
+        defaultProtocol: validatedKey.defaultProtocol,
+        baseUrlOverride: validatedKey.baseUrlOverride,
+        models: validatedKey.models,
+        isDefault: validatedKey.isDefault,
+        defaultModelId: validatedKey.defaultModelId,
+      }
+    }
+
     const id = crypto.randomUUID()
     const now = Date.now()
     const createdBy = actorId || 'system'
@@ -302,6 +378,53 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
       )
       .bind(id, name, preset, baseUrl, visibility, createdBy, now, now)
       .run()
+
+    if (preparedKey) {
+      try {
+        await db
+          .prepare(
+            `INSERT INTO ai_provider_keys (
+              id, provider_id, label, api_key_enc, api_key_hint, default_protocol,
+              base_url_override, models_json, is_default, default_model_id, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)`,
+          )
+          .bind(
+            preparedKey.id,
+            id,
+            preparedKey.label,
+            preparedKey.encrypted,
+            preparedKey.hint,
+            preparedKey.defaultProtocol,
+            preparedKey.baseUrlOverride,
+            JSON.stringify(preparedKey.models),
+            preparedKey.isDefault,
+            preparedKey.defaultModelId,
+            now,
+            now,
+          )
+          .run()
+        if (preparedKey.isDefault === 1) {
+          await clearDefaultInScope(
+            {
+              id,
+              name,
+              preset,
+              base_url: baseUrl,
+              visibility,
+              created_by: createdBy,
+              created_at: now,
+              updated_at: now,
+            },
+            preparedKey.id,
+          )
+        }
+      } catch (err) {
+        await db.prepare('DELETE FROM ai_providers WHERE id = ?1').bind(id).run().catch(() => {})
+        throw err
+      }
+      return { id, key_id: preparedKey.id }
+    }
+
     return { id }
   }
 
@@ -391,25 +514,20 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
     const provider = await getVisibleProvider(providerId, scope)
     if (!provider) throw new AiProviderError(404, 'NOT_FOUND', '供应商不存在或无权访问。')
 
-    const label = requiredText(input.label, '密钥名称')
-    if (!isAiProtocol(input.default_protocol)) {
-      throw new AiProviderError(400, 'VALIDATION_ERROR', '默认协议无效。')
+    let defaultLabel = '默认密钥'
+    if (typeof input.label !== 'string' || !input.label.trim()) {
+      const countRow = await db
+        .prepare('SELECT COUNT(*) AS count FROM ai_provider_keys WHERE provider_id = ?1')
+        .bind(providerId)
+        .first<{ count: number }>()
+      const existingCount = Number(countRow?.count ?? 0)
+      defaultLabel = existingCount === 0 ? '默认密钥' : `密钥 ${existingCount + 1}`
     }
-    const rawKey = typeof input.api_key === 'string' ? input.api_key.trim() : ''
-    if (!rawKey || !/^[!-~]{8,4096}$/.test(rawKey)) {
-      throw new AiProviderError(400, 'VALIDATION_ERROR', 'API Key 格式无效（需 8~4096 个可见 ASCII 字符）。')
-    }
-    const models = parseRequiredModels(input.models)
-    const defaultModelId = input.default_model_id ?? models[0]?.id ?? null
-    if (defaultModelId !== null && !models.some((item) => item.id === defaultModelId)) {
-      throw new AiProviderError(400, 'VALIDATION_ERROR', '默认模型必须存在于模型列表中。')
-    }
-    const baseUrlOverride = parseOptionalUrlOverride(input.base_url_override)
 
+    const validated = validateKeyPayload(input, defaultLabel)
     const id = crypto.randomUUID()
-    const encrypted = await encryptApiKey(options.secret, id, rawKey, options.hkdfInfo)
-    const hint = maskApiKey(rawKey)
-    const isDefault = input.is_default === true ? 1 : 0
+    const encrypted = await encryptApiKey(options.secret, id, validated.rawKey, options.hkdfInfo)
+    const hint = maskApiKey(validated.rawKey)
     const now = Date.now()
 
     await db
@@ -422,20 +540,20 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
       .bind(
         id,
         providerId,
-        label,
+        validated.label,
         encrypted,
         hint,
-        input.default_protocol,
-        baseUrlOverride,
-        JSON.stringify(models),
-        isDefault,
-        defaultModelId,
+        validated.defaultProtocol,
+        validated.baseUrlOverride,
+        JSON.stringify(validated.models),
+        validated.isDefault,
+        validated.defaultModelId,
         now,
         now,
       )
       .run()
 
-    if (isDefault === 1) await clearDefaultInScope(provider, id)
+    if (validated.isDefault === 1) await clearDefaultInScope(provider, id)
     return { id }
   }
 
@@ -465,7 +583,17 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
     const existing = await getVisibleKey(keyId, scope)
     if (!existing) throw new AiProviderError(404, 'NOT_FOUND', '密钥不存在或无权访问。')
 
-    const label = input.label !== undefined ? requiredText(input.label, '密钥名称') : existing.label
+    let label = existing.label
+    if (input.label !== undefined && input.label !== null) {
+      if (typeof input.label !== 'string') {
+        throw new AiProviderError(400, 'VALIDATION_ERROR', '密钥名称必须是字符串。')
+      }
+      const trimmedLabel = input.label.trim()
+      if (trimmedLabel.length > 128) {
+        throw new AiProviderError(400, 'VALIDATION_ERROR', '密钥名称不能超过 128 个字符。')
+      }
+      if (trimmedLabel) label = trimmedLabel
+    }
     const defaultProtocol = input.default_protocol ?? existing.default_protocol
     if (!isAiProtocol(defaultProtocol)) {
       throw new AiProviderError(400, 'VALIDATION_ERROR', '默认协议无效。')
@@ -707,6 +835,114 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
     return resolveDefaultModel(scope)
   }
 
+  const resolveAdhocTarget = async (
+    input: { key_id?: unknown; api_key?: unknown; base_url?: unknown; protocol?: unknown },
+    scope?: AiProviderScope,
+  ): Promise<{ row: KeyJoinRow | null; apiKey: string; baseUrl: string; protocol?: AiProtocol }> => {
+    const readOptStr = (value: unknown, fieldLabel: string): string => {
+      if (value === undefined || value === null) return ''
+      if (typeof value !== 'string') {
+        throw new AiProviderError(400, 'VALIDATION_ERROR', `${fieldLabel}必须是字符串。`)
+      }
+      return value.trim()
+    }
+    const keyId = readOptStr(input.key_id, '密钥 ID')
+    const rawApiKey = readOptStr(input.api_key, 'API Key')
+    const rawBaseUrl = readOptStr(input.base_url, 'Base URL')
+
+    let explicitProtocol: AiProtocol | undefined
+    if (input.protocol !== undefined && input.protocol !== null && input.protocol !== '') {
+      if (!isAiProtocol(input.protocol)) {
+        throw new AiProviderError(400, 'VALIDATION_ERROR', '协议无效。')
+      }
+      explicitProtocol = input.protocol
+    }
+
+    if (rawApiKey && (rawApiKey.length > 4096 || /[\u0000-\u001f\u007f]/.test(rawApiKey))) {
+      throw new AiProviderError(400, 'VALIDATION_ERROR', 'API Key 格式无效。')
+    }
+
+    if (keyId) {
+      const row = await getVisibleKey(keyId, scope)
+      if (!row) throw new AiProviderError(404, 'NOT_FOUND', '密钥不存在或无权访问。')
+      const apiKey = rawApiKey || (await decryptApiKey(options.secret, row.id, row.api_key_enc, options.hkdfInfo))
+      const baseUrl = validateUrl(
+        requiredText(rawBaseUrl || row.base_url_override || row.provider_base_url, 'Base URL', 2048),
+      )
+      return { row, apiKey, baseUrl, protocol: explicitProtocol }
+    }
+
+    if (!rawApiKey) {
+      throw new AiProviderError(400, 'VALIDATION_ERROR', '请提供 API Key 或已保存的密钥 ID。')
+    }
+    const baseUrl = validateUrl(requiredText(rawBaseUrl, 'Base URL', 2048))
+    return { row: null, apiKey: rawApiKey, baseUrl, protocol: explicitProtocol }
+  }
+
+  const discoverModels = async (
+    input: AiDiscoverModelsInput,
+    scope?: AiProviderScope,
+    fetcher?: typeof fetch,
+  ): Promise<AiModelEntry[]> => {
+    const target = await resolveAdhocTarget(input, scope)
+    const protocol = target.protocol ?? target.row?.default_protocol ?? 'openai_chat'
+    try {
+      return await serverDiscoverModels({
+        baseUrl: target.baseUrl,
+        apiKey: target.apiKey,
+        protocol,
+        allowLocal: options.allowLocal,
+        allowedHosts: options.allowedHosts,
+        fetcher,
+      })
+    } catch (err) {
+      if (err instanceof AiProviderError) throw err
+      throw new AiProviderError(502, 'UPSTREAM_ERROR', err instanceof Error ? err.message : '拉取模型失败。')
+    }
+  }
+
+  const testConnection = async (
+    input: AiTestConnectionInput,
+    scope?: AiProviderScope,
+    fetcher?: typeof fetch,
+  ): Promise<AiTestKeyResult> => {
+    if (input.model !== undefined && input.model !== null && typeof input.model !== 'string') {
+      throw new AiProviderError(400, 'VALIDATION_ERROR', '模型 ID 必须是字符串。')
+    }
+    const requestedModel = typeof input.model === 'string' ? input.model.trim() : ''
+    const target = await resolveAdhocTarget(input, scope)
+
+    let model = requestedModel
+    let protocol: AiProtocol
+    if (target.row) {
+      const models = parseModelsJson(target.row.models_json)
+      if (model) {
+        const stored = models.find((item) => item.id === model)
+        protocol = target.protocol ?? stored?.protocol ?? target.row.default_protocol
+      } else {
+        const picked = pickModelFromList(models, undefined, target.row.default_model_id)
+        if (!picked) {
+          throw new AiProviderError(400, 'VALIDATION_ERROR', '请指定要测试的模型 ID。')
+        }
+        model = picked.id
+        protocol = target.protocol ?? picked.protocol ?? target.row.default_protocol
+      }
+    } else {
+      model = requiredText(input.model, '模型 ID', 256)
+      protocol = target.protocol ?? inferProtocolForModel(model, 'openai_chat')
+    }
+
+    return testModelKey({
+      baseUrl: target.baseUrl,
+      apiKey: target.apiKey,
+      model,
+      protocol,
+      allowLocal: options.allowLocal,
+      allowedHosts: options.allowedHosts,
+      fetcher,
+    })
+  }
+
   const testKey = async (
     keyId: string,
     modelId?: string,
@@ -739,6 +975,8 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
     deleteRoute,
     resolveModelByKey,
     resolveModelForFeature,
+    discoverModels,
+    testConnection,
     testKey,
   }
 }

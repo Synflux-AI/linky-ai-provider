@@ -131,6 +131,21 @@ export async function handleAiProviderRequest(req, store, ctx) {
             }
             return jsonResponse({ error: '不支持的请求方法。' }, 405);
         }
+        if (path === '/models/discover') {
+            if (method !== 'POST')
+                return jsonResponse({ error: '不支持的请求方法。' }, 405);
+            requireManage(ctx);
+            const body = await readJsonBody(req);
+            const models = await store.discoverModels(body, scope, ctx.fetcher);
+            return jsonResponse({ models });
+        }
+        if (path === '/test') {
+            if (method !== 'POST')
+                return jsonResponse({ error: '不支持的请求方法。' }, 405);
+            requireManage(ctx);
+            const body = await readJsonBody(req);
+            return jsonResponse(await store.testConnection(body, scope, ctx.fetcher));
+        }
         if (path === '/routes') {
             if (method !== 'GET')
                 return jsonResponse({ error: '不支持的请求方法。' }, 405);

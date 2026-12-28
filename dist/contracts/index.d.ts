@@ -6,6 +6,6 @@ export interface AiProviderApiEndpoint {
     readonly successStatus: number;
 }
 export declare const AI_PROVIDER_API_ENDPOINTS: readonly AiProviderApiEndpoint[];
-export declare const AI_PROVIDER_ERROR_CODES: readonly ['VALIDATION_ERROR', 'INVALID_URL', 'BAD_REQUEST', 'FORBIDDEN', 'NOT_FOUND', 'INTERNAL_ERROR'];
+export declare const AI_PROVIDER_ERROR_CODES: readonly ['VALIDATION_ERROR', 'INVALID_URL', 'BAD_REQUEST', 'FORBIDDEN', 'NOT_FOUND', 'UPSTREAM_ERROR', 'INTERNAL_ERROR'];
 export type AiProviderErrorCode = (typeof AI_PROVIDER_ERROR_CODES)[number];
 export declare const AI_PROVIDER_UI_INVARIANTS: readonly string[];

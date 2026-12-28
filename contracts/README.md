@@ -1,6 +1,6 @@
 # @linky/ai-provider Contracts
 
-Cross-stack API, security, and UI contracts for `@linky/ai-provider` v0.1.0. Use these specs when implementing compatible React UIs or Go/Node backends alongside the built-in Cloudflare D1 and Vue 3 adapters.
+Cross-stack API, security, and UI contracts for `@linky/ai-provider` v0.2.0. Use these specs when implementing compatible React UIs or Go/Node backends alongside the built-in Cloudflare D1 and Vue 3 adapters.
 
 ## Files
 

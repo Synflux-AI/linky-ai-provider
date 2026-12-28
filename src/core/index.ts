@@ -14,6 +14,13 @@ export const AI_PROTOCOL_LABELS: Readonly<Record<AiProtocol, string>> = {
   openai_chat: 'OpenAI Chat Completions',
 }
 
+export const AI_PROTOCOL_SHORT_LABELS: Readonly<Record<AiProtocol, string>> = {
+  openai_responses: 'Responses',
+  anthropic_messages: 'Messages',
+  gemini_v1beta: 'Gemini',
+  openai_chat: 'Chat',
+}
+
 export const PROVIDER_PRESET_IDS = [
   'linkyrouter',
   'openai',
@@ -122,16 +129,32 @@ export interface AiProviderInput {
   preset?: ProviderPresetId
   base_url: string
   visibility?: ProviderVisibility
+  initial_key?: AiProviderKeyInput
 }
 
 export interface AiProviderKeyInput {
-  label: string
+  label?: string
   api_key?: string
   default_protocol: AiProtocol
   base_url_override?: string | null
   models: AiModelEntry[]
   is_default?: boolean
   default_model_id?: string | null
+}
+
+export interface AiDiscoverModelsInput {
+  key_id?: string
+  api_key?: string
+  base_url?: string
+  protocol?: AiProtocol
+}
+
+export interface AiTestConnectionInput {
+  key_id?: string
+  api_key?: string
+  base_url?: string
+  protocol?: AiProtocol
+  model?: string
 }
 
 export interface AiFeatureDefinition {
@@ -170,15 +193,40 @@ export interface AiTestKeyResult {
 
 export interface AiProviderClient {
   listProviders(): Promise<AiProvider[]>
-  createProvider(input: AiProviderInput): Promise<{ id: string }>
+  createProvider(input: AiProviderInput): Promise<{ id: string; key_id?: string }>
   updateProvider(id: string, input: Partial<AiProviderInput>): Promise<{ id: string }>
   deleteProvider(id: string): Promise<{ ok: true }>
   createKey(providerId: string, input: AiProviderKeyInput): Promise<{ id: string }>
   updateKey(keyId: string, input: Partial<AiProviderKeyInput>): Promise<{ id: string }>
   deleteKey(keyId: string): Promise<{ ok: true }>
   testKey(keyId: string, modelId?: string): Promise<AiTestKeyResult>
+  discoverModels(input: AiDiscoverModelsInput): Promise<{ models: AiModelEntry[] }>
+  testConnection(input: AiTestConnectionInput): Promise<AiTestKeyResult>
   listRoutes(): Promise<AiFeatureRoute[]>
   setRoute(feature: string, route: { key_id: string | null; model_id: string | null }): Promise<AiFeatureRoute>
+}
+
+export function inferProtocolForModel(
+  modelId: string,
+  fallback: AiProtocol = 'openai_chat',
+): AiProtocol {
+  const trimmed = modelId.trim().toLowerCase()
+  if (!trimmed) return fallback
+  const slashIdx = trimmed.lastIndexOf('/')
+  const bare = slashIdx >= 0 ? trimmed.slice(slashIdx + 1) : trimmed
+  if (!bare) return fallback
+  if (bare.includes('claude')) return 'anthropic_messages'
+  if (bare.includes('gemini')) return 'gemini_v1beta'
+  if (
+    bare.startsWith('gpt-') ||
+    bare.startsWith('o1') ||
+    bare.startsWith('o3') ||
+    bare.startsWith('o4') ||
+    bare.includes('codex')
+  ) {
+    return 'openai_responses'
+  }
+  return fallback
 }
 
 export function isAiProtocol(value: unknown): value is AiProtocol {
@@ -282,12 +330,27 @@ export function parseModelChoiceValue(value: string): { keyId: string; modelId: 
 
 export function buildModelChoices(providers: readonly AiProvider[]): AiModelChoice[] {
   const choices: AiModelChoice[] = []
-  for (const provider of providers) {
-    for (const key of provider.keys) {
+  const activeProviders = providers.filter((p) => p.keys.some((k) => k.models.length > 0))
+  const multiProvider = activeProviders.length > 1
+
+  for (const provider of activeProviders) {
+    const activeKeys = provider.keys.filter((k) => k.models.length > 0)
+    const multiKey = activeKeys.length > 1
+    for (const key of activeKeys) {
       const defaultModelId = key.default_model_id ?? key.models[0]?.id ?? null
       for (const model of key.models) {
         const modelLabel = model.label?.trim() || model.id
+        const protocol = model.protocol ?? key.default_protocol
+        const shortProtocol = AI_PROTOCOL_SHORT_LABELS[protocol]
         const isDefault = key.is_default && model.id === defaultModelId
+        const label =
+          multiProvider && multiKey
+            ? `${modelLabel} · ${provider.name} / ${key.label} · ${shortProtocol}`
+            : multiProvider
+              ? `${modelLabel} · ${provider.name} · ${shortProtocol}`
+              : multiKey
+                ? `${modelLabel} · ${key.label} · ${shortProtocol}`
+                : `${modelLabel} · ${shortProtocol}`
         choices.push({
           value: formatModelChoiceValue(key.id, model.id),
           keyId: key.id,
@@ -296,8 +359,8 @@ export function buildModelChoices(providers: readonly AiProvider[]): AiModelChoi
           keyLabel: key.label,
           modelId: model.id,
           modelLabel,
-          label: `${provider.name} / ${modelLabel} (${key.label})`,
-          protocol: model.protocol ?? key.default_protocol,
+          label,
+          protocol,
           isDefault,
         })
       }
@@ -371,7 +434,10 @@ export function createHttpAiProviderClient(
       return res.providers
     },
     createProvider(input) {
-      return request<{ id: string }>('/providers', { method: 'POST', body: JSON.stringify(input) })
+      return request<{ id: string; key_id?: string }>('/providers', {
+        method: 'POST',
+        body: JSON.stringify(input),
+      })
     },
     updateProvider(id, input) {
       return request<{ id: string }>(`/providers/${encodeURIComponent(id)}`, {
@@ -401,6 +467,18 @@ export function createHttpAiProviderClient(
       return request<AiTestKeyResult>(`/keys/${encodeURIComponent(keyId)}/test`, {
         method: 'POST',
         body: JSON.stringify(modelId ? { modelId } : {}),
+      })
+    },
+    discoverModels(input) {
+      return request<{ models: AiModelEntry[] }>('/models/discover', {
+        method: 'POST',
+        body: JSON.stringify(input),
+      })
+    },
+    testConnection(input) {
+      return request<AiTestKeyResult>('/test', {
+        method: 'POST',
+        body: JSON.stringify(input),
       })
     },
     async listRoutes() {
