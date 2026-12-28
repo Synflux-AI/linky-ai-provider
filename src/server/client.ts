@@ -62,7 +62,7 @@ function redactSecret(message: string, secret: string): string {
 }
 
 function redactApiKey(message: string, rawKey: string): string {
-  return redactSecret(redactSecret(message, rawKey.trim()), rawKey)
+  return redactSecret(redactSecret(message, rawKey), rawKey.trim())
 }
 
 function joinParts(parts?: ReadonlyArray<{ text?: string }>): string {
@@ -188,7 +188,7 @@ export async function invokeModel(options: InvokeModelOptions): Promise<InvokeMo
       signal: AbortSignal.timeout(options.timeoutMs ?? 60000),
     })
   } catch (err) {
-    const detail = err instanceof Error ? redactSecret(err.message, apiKey) : '网络异常'
+    const detail = err instanceof Error ? redactApiKey(err.message, options.apiKey) : '网络异常'
     throw new Error(`模型请求失败：${detail}`)
   }
 
@@ -275,7 +275,7 @@ export async function invokeModel(options: InvokeModelOptions): Promise<InvokeMo
   }
 
   const text = rawText.trim()
-  if (!text || text.includes(apiKey)) {
+  if (!text || text.includes(apiKey) || text.includes(options.apiKey)) {
     throw new Error('模型响应内容无效。')
   }
 
@@ -299,14 +299,19 @@ export async function discoverModels(options: DiscoverModelsOptions): Promise<Ai
   const root = validated.normalizedUrl.replace(/\/v1(?:beta)?$/i, '')
   const fetcher = options.fetcher ?? fetch
   const timeoutMs = options.timeoutMs ?? 15000
+  const deadline = Date.now() + timeoutMs
 
   const sendGet = async (url: string, headers: Headers): Promise<Response> => {
+    const remainingMs = deadline - Date.now()
+    if (remainingMs <= 0) {
+      throw new Error('拉取模型失败：请求超时。')
+    }
     try {
       return await fetcher(url, {
         method: 'GET',
         headers,
         redirect: 'manual',
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: AbortSignal.timeout(remainingMs),
       })
     } catch (err) {
       const detail = err instanceof Error ? redactApiKey(err.message, options.apiKey) : '网络异常'
@@ -398,11 +403,21 @@ export async function discoverModels(options: DiscoverModelsOptions): Promise<Ai
             : ''
     }
 
-    if (!rawId || rawId.length > 256 || rawId.includes(apiKey) || deduped.has(rawId)) continue
+    if (
+      !rawId ||
+      rawId.length > 256 ||
+      rawId.includes(apiKey) ||
+      rawId.includes(options.apiKey) ||
+      deduped.has(rawId)
+    ) {
+      continue
+    }
 
     const entry: AiModelEntry = { id: rawId }
-    const cleanLabel = rawLabel.trim().slice(0, 128)
-    if (cleanLabel && !cleanLabel.includes(apiKey)) entry.label = cleanLabel
+    const trimmedLabel = rawLabel.trim()
+    if (trimmedLabel && !trimmedLabel.includes(apiKey) && !trimmedLabel.includes(options.apiKey)) {
+      entry.label = trimmedLabel.slice(0, 128)
+    }
 
     const inferred = inferProtocolForModel(rawId, defaultProtocol)
     if (inferred !== defaultProtocol) entry.protocol = inferred

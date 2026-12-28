@@ -19,14 +19,14 @@ All paths below are relative to the host mount prefix (for example `/api/ai`). E
 | --- | --- | --- | --- | --- |
 | `GET` | `/providers` | No | `200 { providers: AiProvider[] }` | Filters to `visibility = "team"` or `created_by = actorId`. Keys omit `api_key_enc`. |
 | `POST` | `/providers` | Yes | `201 { id, key_id? }` | Validates `name`, `preset`, `visibility`, SSRF-safe `base_url`, and optional `initial_key` (validated and encrypted before insert; deletes provider row if key insert fails). |
-| `PATCH` | `/providers/:id` | Yes | `200 { id }` | Partial update; returns `404` when missing or not visible. Switching to `private` requires creator ownership and clears bound global routes. |
+| `PATCH` | `/providers/:id` | Yes | `200 { id }` | Partial update; returns `404` when missing or not visible. Switching to `private` requires creator ownership and clears bound global routes. Cross-origin `base_url` change is rejected (`400 VALIDATION_ERROR`) while any child key inherits the provider URL (`base_url_override IS NULL`). |
 | `DELETE` | `/providers/:id` | Yes | `200 { ok: true }` | Clears referencing route `key_id`/`model_id` and cascades deletion to child keys. |
-| `POST` | `/providers/:id/keys` | Yes | `201 { id }` | Requires `api_key` (8..4096 printable ASCII chars) and non-empty `models`. Optional `label` defaults to `默认密钥` (first key) or `密钥 N`. |
-| `PATCH` | `/keys/:keyId` | Yes | `200 { id }` | Blank or omitted `api_key` preserves existing encrypted secret; blank `label` preserves existing label. Removing a routed model clears that route's `model_id`. |
+| `POST` | `/providers/:id/keys` | Yes | `201 { id }` | Requires `api_key` (8..4096 printable ASCII chars) and non-empty `models`. Optional `label` picks the first unused `默认密钥` or `密钥 N`. |
+| `PATCH` | `/keys/:keyId` | Yes | `200 { id }` | Blank or omitted `api_key` preserves existing encrypted secret; blank `label` preserves existing label. Changing effective origin via `base_url_override` without a fresh `api_key` is rejected (`400 VALIDATION_ERROR`). Removing a routed model clears that route's `model_id`. |
 | `DELETE` | `/keys/:keyId` | Yes | `200 { ok: true }` | Clears referencing route `key_id`/`model_id` and deletes key. |
 | `POST` | `/keys/:keyId/test` | Yes | `200 AiTestKeyResult` | Optional body `{ modelId? }`. Runs lightweight probe (`test: true`, 15s timeout). |
-| `POST` | `/models/discover` | Yes | `200 { models: AiModelEntry[] }` | Accepts `{ key_id?, api_key?, base_url?, protocol? }`. Proxies upstream model listing with strict SSRF validation, `redirect: "manual"`, 15s timeout, header-only auth, secret redaction, deduplication, sort, and 500-entry cap. Foreign private `key_id` returns `404`. |
-| `POST` | `/test` | Yes | `200 AiTestKeyResult` | Accepts `{ key_id?, api_key?, base_url?, protocol?, model? }`. Supports unsaved credentials or saved `key_id` with form-edited overrides (still SSRF-validated). Foreign private `key_id` returns `404`. |
+| `POST` | `/models/discover` | Yes | `200 { models: AiModelEntry[] }` | Accepts `{ key_id?, api_key?, base_url?, protocol? }`. Proxies upstream model listing with strict SSRF validation, `redirect: "manual"`, 15s shared timeout deadline, header-only auth, secret redaction, deduplication, sort, and 500-entry cap. Foreign private `key_id` returns `404`; cross-origin `base_url` override with `key_id` and no fresh `api_key` returns `400 VALIDATION_ERROR`. |
+| `POST` | `/test` | Yes | `200 AiTestKeyResult` | Accepts `{ key_id?, api_key?, base_url?, protocol?, model? }`. Supports unsaved credentials or saved `key_id` with same-origin overrides (still SSRF-validated). Foreign private `key_id` returns `404`; cross-origin `base_url` override with `key_id` and no fresh `api_key` returns `400 VALIDATION_ERROR`; `model` length must be `<= 256`. |
 | `GET` | `/routes` | No | `200 { routes: AiFeatureRoute[] }` | Lists feature-to-model routing rows visible to the caller (never exposes another actor's private key route). |
 | `PUT` / `PATCH` | `/routes/:feature` | Yes | `200 AiFeatureRoute` | Body `{ key_id: string \| null, model_id?: string \| null }`. Validates team-shared key and model membership. |
 | `DELETE` | `/routes/:feature` | Yes | `200 { ok: true }` | Removes route so feature falls back to default model. |
@@ -37,7 +37,7 @@ Unmatched paths return `null` from the D1 request handler so host routers can co
 
 Error responses return `{ error: string, code?: AiProviderErrorCode }`:
 
-- `400 VALIDATION_ERROR` — invalid fields, duplicate/empty/excessive (>100) models, invalid protocol, invalid API key format.
+- `400 VALIDATION_ERROR` — invalid fields, duplicate/empty/excessive (>100) models, model ID >256 chars, invalid protocol, invalid API key format, or cross-origin Base URL change/override without supplying a fresh API key.
 - `400 INVALID_URL` — URL failed SSRF validation.
 - `400 BAD_REQUEST` — malformed JSON body or path segment encoding.
 - `403 FORBIDDEN` — mutating or probe endpoint invoked with `canManage: false`.

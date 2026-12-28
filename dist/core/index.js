@@ -80,15 +80,11 @@ export function inferProtocolForModel(modelId, fallback = 'openai_chat') {
     const bare = slashIdx >= 0 ? trimmed.slice(slashIdx + 1) : trimmed;
     if (!bare)
         return fallback;
-    if (bare.includes('claude'))
+    if (/^claude(?:$|[-._])/.test(bare))
         return 'anthropic_messages';
-    if (bare.includes('gemini'))
+    if (/^gemini(?:$|[-._])/.test(bare))
         return 'gemini_v1beta';
-    if (bare.startsWith('gpt-') ||
-        bare.startsWith('o1') ||
-        bare.startsWith('o3') ||
-        bare.startsWith('o4') ||
-        bare.includes('codex')) {
+    if (/^(?:gpt-|o[134](?:$|[-._])|codex(?:$|[-._]))/.test(bare)) {
         return 'openai_responses';
     }
     return fallback;

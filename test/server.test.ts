@@ -578,5 +578,63 @@ describe('discoverModels', () => {
     } catch (err) {
       expect(String(err)).not.toContain('sk-padded-disc-secret')
     }
+
+    // Pre-slice secret-leak check with >128-char API key echoed inside displayName
+    const longKey = `sk-test-${'a'.repeat(140)}`
+    const longLeakFetch = (async () =>
+      Response.json({
+        models: [
+          { name: 'models/gemini-2.5-pro', displayName: `prefix ${longKey} suffix` },
+          { name: 'models/gemini-2.5-flash', displayName: 'Clean Label' },
+        ],
+      })) as unknown as typeof fetch
+    const longLeakResult = await discoverModels({
+      baseUrl: 'https://generativelanguage.googleapis.com',
+      apiKey: longKey,
+      protocol: 'gemini_v1beta',
+      fetcher: longLeakFetch,
+    })
+    expect(longLeakResult).toEqual([
+      { id: 'gemini-2.5-flash', label: 'Clean Label' },
+      { id: 'gemini-2.5-pro' },
+    ])
+
+    // Shared timeout deadline across Anthropic 401/403 Bearer retry
+    let retryCalls = 0
+    const slow401Fetch = (async () => {
+      retryCalls += 1
+      await new Promise((resolve) => setTimeout(resolve, 60))
+      return new Response('unauthorized', { status: 401 })
+    }) as unknown as typeof fetch
+    await expect(
+      discoverModels({
+        baseUrl: 'https://api.anthropic.com',
+        apiKey: 'sk-anth-timeout',
+        protocol: 'anthropic_messages',
+        timeoutMs: 30,
+        fetcher: slow401Fetch,
+      }),
+    ).rejects.toThrow(/超时/)
+    expect(retryCalls).toBe(1)
+
+    // Raw-before-trimmed redaction order in invokeModel
+    const rawPaddedInvokeFetch = (async () => {
+      throw new Error('upstream rejected   sk-padded-invoke-key   verbatim')
+    }) as unknown as typeof fetch
+    try {
+      await invokeModel({
+        baseUrl: 'https://api.openai.com',
+        apiKey: '  sk-padded-invoke-key  ',
+        model: 'gpt-4.1',
+        protocol: 'openai_responses',
+        userPrompt: 'hi',
+        fetcher: rawPaddedInvokeFetch,
+      })
+      throw new Error('should have thrown')
+    } catch (err) {
+      const msg = String(err)
+      expect(msg).not.toContain('sk-padded-invoke-key')
+      expect(msg).toContain('rejected [REDACTED] verbatim')
+    }
   })
 })

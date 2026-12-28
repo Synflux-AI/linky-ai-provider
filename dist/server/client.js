@@ -6,7 +6,7 @@ function redactSecret(message, secret) {
     return message.split(secret).join('[REDACTED]');
 }
 function redactApiKey(message, rawKey) {
-    return redactSecret(redactSecret(message, rawKey.trim()), rawKey);
+    return redactSecret(redactSecret(message, rawKey), rawKey.trim());
 }
 function joinParts(parts) {
     if (!parts)
@@ -138,7 +138,7 @@ export async function invokeModel(options) {
         });
     }
     catch (err) {
-        const detail = err instanceof Error ? redactSecret(err.message, apiKey) : '网络异常';
+        const detail = err instanceof Error ? redactApiKey(err.message, options.apiKey) : '网络异常';
         throw new Error(`模型请求失败：${detail}`);
     }
     if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
@@ -225,7 +225,7 @@ export async function invokeModel(options) {
         }
     }
     const text = rawText.trim();
-    if (!text || text.includes(apiKey)) {
+    if (!text || text.includes(apiKey) || text.includes(options.apiKey)) {
         throw new Error('模型响应内容无效。');
     }
     return usage ? { text, usage, rawStatus: response.status } : { text, rawStatus: response.status };
@@ -247,13 +247,18 @@ export async function discoverModels(options) {
     const root = validated.normalizedUrl.replace(/\/v1(?:beta)?$/i, '');
     const fetcher = options.fetcher ?? fetch;
     const timeoutMs = options.timeoutMs ?? 15000;
+    const deadline = Date.now() + timeoutMs;
     const sendGet = async (url, headers) => {
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) {
+            throw new Error('拉取模型失败：请求超时。');
+        }
         try {
             return await fetcher(url, {
                 method: 'GET',
                 headers,
                 redirect: 'manual',
-                signal: AbortSignal.timeout(timeoutMs),
+                signal: AbortSignal.timeout(remainingMs),
             });
         }
         catch (err) {
@@ -345,12 +350,18 @@ export async function discoverModels(options) {
                         ? record.displayName
                         : '';
         }
-        if (!rawId || rawId.length > 256 || rawId.includes(apiKey) || deduped.has(rawId))
+        if (!rawId ||
+            rawId.length > 256 ||
+            rawId.includes(apiKey) ||
+            rawId.includes(options.apiKey) ||
+            deduped.has(rawId)) {
             continue;
+        }
         const entry = { id: rawId };
-        const cleanLabel = rawLabel.trim().slice(0, 128);
-        if (cleanLabel && !cleanLabel.includes(apiKey))
-            entry.label = cleanLabel;
+        const trimmedLabel = rawLabel.trim();
+        if (trimmedLabel && !trimmedLabel.includes(apiKey) && !trimmedLabel.includes(options.apiKey)) {
+            entry.label = trimmedLabel.slice(0, 128);
+        }
         const inferred = inferProtocolForModel(rawId, defaultProtocol);
         if (inferred !== defaultProtocol)
             entry.protocol = inferred;

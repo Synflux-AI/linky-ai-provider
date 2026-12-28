@@ -133,17 +133,32 @@ describe('core helpers', () => {
     expect(() => validateModelsInput(tooMany)).toThrow()
   })
 
-  it('infers protocol for common model IDs with org/ stripping and fallback', () => {
-    expect(inferProtocolForModel('claude-sonnet-4-5')).toBe('anthropic_messages')
+  it('infers protocol for common model IDs with org/ stripping, bounded matching, and fallback', () => {
+    expect(inferProtocolForModel('claude-sonnet-4-6')).toBe('anthropic_messages')
+    expect(inferProtocolForModel('anthropic/claude-opus-4')).toBe('anthropic_messages')
     expect(inferProtocolForModel('anthropic/CLAUDE-3-7-Sonnet')).toBe('anthropic_messages')
-    expect(inferProtocolForModel('gemini-2.5-pro')).toBe('gemini_v1beta')
-    expect(inferProtocolForModel('google/gemini-2.5-flash')).toBe('gemini_v1beta')
+    expect(inferProtocolForModel('gemini-2.5-flash')).toBe('gemini_v1beta')
+    expect(inferProtocolForModel('google/gemini-2.5-pro')).toBe('gemini_v1beta')
+    expect(inferProtocolForModel('gpt-5.2-codex')).toBe('openai_responses')
     expect(inferProtocolForModel('gpt-4.1-mini')).toBe('openai_responses')
     expect(inferProtocolForModel('openai/GPT-5')).toBe('openai_responses')
+    expect(inferProtocolForModel('o1')).toBe('openai_responses')
     expect(inferProtocolForModel('o1-mini')).toBe('openai_responses')
     expect(inferProtocolForModel('o3')).toBe('openai_responses')
+    expect(inferProtocolForModel('o3-mini')).toBe('openai_responses')
     expect(inferProtocolForModel('o4-mini')).toBe('openai_responses')
+    expect(inferProtocolForModel('codex-mini')).toBe('openai_responses')
     expect(inferProtocolForModel('codex-mini-latest')).toBe('openai_responses')
+
+    // Bounded matching rejects false-positive substrings / numeric suffixes
+    expect(inferProtocolForModel('o10', 'openai_chat')).toBe('openai_chat')
+    expect(inferProtocolForModel('o100', 'openai_chat')).toBe('openai_chat')
+    expect(inferProtocolForModel('o365-chat', 'openai_chat')).toBe('openai_chat')
+    expect(inferProtocolForModel('o400', 'openai_chat')).toBe('openai_chat')
+    expect(inferProtocolForModel('custom-claude-proxy', 'openai_chat')).toBe('openai_chat')
+    expect(inferProtocolForModel('my-gemini-clone', 'openai_chat')).toBe('openai_chat')
+    expect(inferProtocolForModel('my-codex-model', 'openai_chat')).toBe('openai_chat')
+
     expect(inferProtocolForModel('deepseek-chat')).toBe('openai_chat')
     expect(inferProtocolForModel('custom-model', 'anthropic_messages')).toBe('anthropic_messages')
     expect(inferProtocolForModel('   ', 'gemini_v1beta')).toBe('gemini_v1beta')

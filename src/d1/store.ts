@@ -419,6 +419,7 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
           )
         }
       } catch (err) {
+        await db.prepare('DELETE FROM ai_provider_keys WHERE id = ?1').bind(preparedKey.id).run().catch(() => {})
         await db.prepare('DELETE FROM ai_providers WHERE id = ?1').bind(id).run().catch(() => {})
         throw err
       }
@@ -456,6 +457,19 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
     }
     const baseUrl =
       input.base_url !== undefined ? validateUrl(requiredText(input.base_url, 'Base URL', 2048)) : existing.base_url
+    if (new URL(baseUrl).origin !== new URL(existing.base_url).origin) {
+      const inheritingKey = await db
+        .prepare('SELECT id FROM ai_provider_keys WHERE provider_id = ?1 AND base_url_override IS NULL LIMIT 1')
+        .bind(id)
+        .first<{ id: string }>()
+      if (inheritingKey) {
+        throw new AiProviderError(
+          400,
+          'VALIDATION_ERROR',
+          '存在继承该供应商 Base URL 的密钥；跨源修改地址前请先删除或为这些密钥重新配置地址与 API Key。',
+        )
+      }
+    }
     const now = Date.now()
     await db
       .prepare(
@@ -516,12 +530,18 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
 
     let defaultLabel = '默认密钥'
     if (typeof input.label !== 'string' || !input.label.trim()) {
-      const countRow = await db
-        .prepare('SELECT COUNT(*) AS count FROM ai_provider_keys WHERE provider_id = ?1')
+      const existingRows = await db
+        .prepare('SELECT label FROM ai_provider_keys WHERE provider_id = ?1')
         .bind(providerId)
-        .first<{ count: number }>()
-      const existingCount = Number(countRow?.count ?? 0)
-      defaultLabel = existingCount === 0 ? '默认密钥' : `密钥 ${existingCount + 1}`
+        .all<{ label: string }>()
+      const usedLabels = new Set((existingRows.results ?? []).map((row) => row.label))
+      if (usedLabels.has('默认密钥')) {
+        let index = 2
+        while (usedLabels.has(`密钥 ${index}`)) {
+          index += 1
+        }
+        defaultLabel = `密钥 ${index}`
+      }
     }
 
     const validated = validateKeyPayload(input, defaultLabel)
@@ -620,6 +640,16 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
         : existing.base_url_override
 
     const rawKey = typeof input.api_key === 'string' ? input.api_key.trim() : ''
+    const oldEffectiveUrl = existing.base_url_override || existing.provider_base_url
+    const newEffectiveUrl = baseUrlOverride || existing.provider_base_url
+    if (!rawKey && new URL(newEffectiveUrl).origin !== new URL(oldEffectiveUrl).origin) {
+      throw new AiProviderError(
+        400,
+        'VALIDATION_ERROR',
+        '修改为跨源 Base URL 覆盖时必须重新提供 API Key。',
+      )
+    }
+
     let apiKeyEnc = existing.api_key_enc
     let apiKeyHint = existing.api_key_hint
     if (rawKey) {
@@ -858,17 +888,25 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
       explicitProtocol = input.protocol
     }
 
-    if (rawApiKey && (rawApiKey.length > 4096 || /[\u0000-\u001f\u007f]/.test(rawApiKey))) {
-      throw new AiProviderError(400, 'VALIDATION_ERROR', 'API Key 格式无效。')
+    if (rawApiKey && !/^[!-~]{8,4096}$/.test(rawApiKey)) {
+      throw new AiProviderError(400, 'VALIDATION_ERROR', 'API Key 格式无效（需 8~4096 个可见 ASCII 字符）。')
     }
 
     if (keyId) {
       const row = await getVisibleKey(keyId, scope)
       if (!row) throw new AiProviderError(404, 'NOT_FOUND', '密钥不存在或无权访问。')
       const apiKey = rawApiKey || (await decryptApiKey(options.secret, row.id, row.api_key_enc, options.hkdfInfo))
+      const storedEffectiveBaseUrl = row.base_url_override || row.provider_base_url
       const baseUrl = validateUrl(
-        requiredText(rawBaseUrl || row.base_url_override || row.provider_base_url, 'Base URL', 2048),
+        requiredText(rawBaseUrl || storedEffectiveBaseUrl, 'Base URL', 2048),
       )
+      if (!rawApiKey && rawBaseUrl && new URL(baseUrl).origin !== new URL(storedEffectiveBaseUrl).origin) {
+        throw new AiProviderError(
+          400,
+          'VALIDATION_ERROR',
+          '未重新提供 API Key 时，不允许将已保存密钥用于跨源 Base URL。',
+        )
+      }
       return { row, apiKey, baseUrl, protocol: explicitProtocol }
     }
 
@@ -910,6 +948,9 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
       throw new AiProviderError(400, 'VALIDATION_ERROR', '模型 ID 必须是字符串。')
     }
     const requestedModel = typeof input.model === 'string' ? input.model.trim() : ''
+    if (requestedModel.length > 256) {
+      throw new AiProviderError(400, 'VALIDATION_ERROR', '模型 ID 长度不能超过 256。')
+    }
     const target = await resolveAdhocTarget(input, scope)
 
     let model = requestedModel

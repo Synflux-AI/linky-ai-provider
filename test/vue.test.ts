@@ -581,4 +581,171 @@ describe('LkAiProviderManager', () => {
     expect('visibility' in updatedPayloads[0]!).toBe(false)
     expect((await client.listProviders())[0]?.visibility).toBe('private')
   })
+
+  it('guards against stale discoverModels/testConnection on preset switch and dialog close', async () => {
+    const { client } = createMemoryClient([])
+    let resolveDiscover!: (value: { models: AiModelEntry[] }) => void
+    let resolveTest!: (value: {
+      ok: boolean
+      model: string
+      protocol: 'openai_responses'
+      latencyMs: number
+      message: string
+    }) => void
+    client.discoverModels = () => new Promise((resolve) => { resolveDiscover = resolve })
+    client.testConnection = () => new Promise((resolve) => { resolveTest = resolve })
+
+    const root = mount(() =>
+      h(LkAiProviderManager, {
+        client,
+        canManage: true,
+        teleportTo: false,
+      }),
+    )
+    await flush()
+
+    ;(root.querySelector('[data-action="add-provider"]') as HTMLButtonElement).click()
+    await flush()
+
+    const keyInput = root.querySelector('[data-field="api-key"]') as HTMLInputElement
+    keyInput.value = 'sk-race-test-123456'
+    keyInput.dispatchEvent(new Event('input'))
+    const quickInput = root.querySelector('[data-field="quick-model"]') as HTMLInputElement
+    quickInput.value = 'gpt-4.1'
+    quickInput.dispatchEvent(new Event('input'))
+    await flush()
+    ;(root.querySelector('[data-action="quick-add-model"]') as HTMLButtonElement).click()
+    await flush()
+
+    // Start in-flight discoverModels, then switch preset -> loading resets and stale result ignored
+    const discoverBtn = root.querySelector('[data-action="discover-models"]') as HTMLButtonElement
+    discoverBtn.click()
+    await flush()
+    expect(discoverBtn.disabled || discoverBtn.getAttribute('aria-busy') === 'true').toBe(true)
+
+    ;(root.querySelector('[data-preset="openai"]') as HTMLButtonElement).click()
+    await flush()
+    expect(discoverBtn.getAttribute('aria-busy')).not.toBe('true')
+
+    resolveDiscover({ models: [{ id: 'stale-model' }] })
+    await flush()
+    expect(root.querySelector('[data-panel="model-picker"]')).toBeNull()
+
+    // Start in-flight testConnection, close dialog, reopen -> stale result never shows
+    ;(root.querySelector('[data-action="dialog-test-connection"]') as HTMLButtonElement).click()
+    await flush()
+    ;(root.querySelector('[data-action="dialog-cancel"]') as HTMLButtonElement).click()
+    await flush()
+    ;(root.querySelector('[data-action="add-provider"]') as HTMLButtonElement).click()
+    await flush()
+
+    resolveTest({
+      ok: true,
+      model: 'gpt-4.1',
+      protocol: 'openai_responses',
+      latencyMs: 99,
+      message: 'stale connection',
+    })
+    await flush()
+    expect(root.querySelector('[data-notice="dialog-test-result"]')).toBeNull()
+  })
+
+  it('isolates concurrent per-key testKey states and ignores completions after delete', async () => {
+    const twoKeySeed: AiProvider[] = [
+      {
+        ...seedProviders[0]!,
+        keys: [
+          seedProviders[0]!.keys[0]!,
+          {
+            ...seedProviders[0]!.keys[0]!,
+            id: 'k2',
+            label: 'Backup',
+            is_default: false,
+            models: [{ id: 'gpt-4.1-mini', label: 'GPT-4.1 Mini' }],
+            default_model_id: 'gpt-4.1-mini',
+          },
+        ],
+      },
+    ]
+    const { client } = createMemoryClient(twoKeySeed)
+    const resolvers = new Map<string, (value: {
+      ok: boolean
+      model: string
+      protocol: 'openai_responses'
+      latencyMs: number
+      message: string
+    }) => void>()
+    client.testKey = (keyId) => new Promise((resolve) => { resolvers.set(keyId, resolve) })
+
+    const root = mount(() =>
+      h(LkAiProviderManager, {
+        client,
+        canManage: true,
+        teleportTo: false,
+      }),
+    )
+    await flush()
+
+    const k1TestBtn = root.querySelector('[data-key-id="k1"] [data-action="test-key"]') as HTMLButtonElement
+    const k2TestBtn = root.querySelector('[data-key-id="k2"] [data-action="test-key"]') as HTMLButtonElement
+    k1TestBtn.click()
+    k2TestBtn.click()
+    await flush()
+
+    expect(k1TestBtn.getAttribute('aria-busy')).toBe('true')
+    expect(k2TestBtn.getAttribute('aria-busy')).toBe('true')
+
+    // k2 finishes first while k1 stays loading
+    resolvers.get('k2')!({
+      ok: true,
+      model: 'gpt-4.1-mini',
+      protocol: 'openai_responses',
+      latencyMs: 22,
+      message: '连接成功',
+    })
+    await flush()
+    expect(k2TestBtn.getAttribute('aria-busy')).not.toBe('true')
+    expect(k1TestBtn.getAttribute('aria-busy')).toBe('true')
+    expect(root.querySelector('[data-test-result="k2"]')?.textContent).toContain('22ms')
+    expect(root.querySelector('[data-test-result="k1"]')).toBeNull()
+
+    // Delete k1 while its test is still in flight; resolving stale promise must not populate result
+    ;(root.querySelector('[data-key-id="k1"] [data-action="delete-key"]') as HTMLButtonElement).click()
+    await flush()
+    const confirmBtn = Array.from(root.querySelectorAll('.lk-dialog__footer button')).find((b) =>
+      b.textContent?.includes('确认删除'),
+    ) as HTMLButtonElement
+    confirmBtn.click()
+    await flush()
+
+    resolvers.get('k1')!({
+      ok: true,
+      model: 'gpt-4.1',
+      protocol: 'openai_responses',
+      latencyMs: 77,
+      message: 'stale k1',
+    })
+    await flush()
+    expect(root.querySelector('[data-test-result="k1"]')).toBeNull()
+  })
+
+  it('displays effective key default model when route.model_id is null', async () => {
+    const { client } = createMemoryClient(seedProviders)
+    client.listRoutes = async () => [
+      { feature: 'summary', key_id: 'k1', model_id: null, updated_at: 1 },
+    ]
+    const root = mount(() =>
+      h(LkAiProviderManager, {
+        client,
+        canManage: true,
+        features: [{ feature: 'summary', label: '内容摘要' }],
+        teleportTo: false,
+      }),
+    )
+    await flush()
+
+    const combo = root.querySelector('[data-feature="summary"] button[role="combobox"]') as HTMLButtonElement
+    expect(combo.textContent).toContain('GPT-4.1 · Responses')
+    expect(combo.textContent).not.toContain('跟随全局默认模型')
+  })
 })

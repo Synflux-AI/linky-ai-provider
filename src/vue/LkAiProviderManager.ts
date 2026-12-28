@@ -132,9 +132,15 @@ export const LkAiProviderManager = defineComponent({
     const saving = ref(false)
     const discovering = ref(false)
     const dialogTesting = ref(false)
-    const testingKeyId = ref<string | null>(null)
+    const testingKeySeqs = ref<Record<string, number>>({})
     const routingFeature = ref<string | null>(null)
     const notice = ref<NoticeState | null>(null)
+
+    let formSessionSeq = 0
+    let discoverSeq = 0
+    let dialogTestSeq = 0
+    let keyTestSeqCounter = 0
+    const keyTestSeqByKey = new Map<string, number>()
 
     const selectedTestModelByKey = ref<Record<string, string>>({})
     const keyTestResults = ref<Record<string, AiTestKeyResult>>({})
@@ -215,7 +221,35 @@ export const LkAiProviderManager = defineComponent({
       return parent?.base_url ?? ''
     }
 
+    const invalidateFormSession = () => {
+      formSessionSeq += 1
+      discovering.value = false
+      dialogTesting.value = false
+    }
+
+    const closeFormDialog = () => {
+      invalidateFormSession()
+      formDialogOpen.value = false
+    }
+
+    const invalidateKeyTests = (keyIds: readonly string[], clearSelection: boolean) => {
+      if (keyIds.length === 0) return
+      const nextResults = { ...keyTestResults.value }
+      const nextTesting = { ...testingKeySeqs.value }
+      const nextSelected = clearSelection ? { ...selectedTestModelByKey.value } : null
+      for (const id of keyIds) {
+        keyTestSeqByKey.set(id, ++keyTestSeqCounter)
+        delete nextResults[id]
+        delete nextTesting[id]
+        if (nextSelected) delete nextSelected[id]
+      }
+      keyTestResults.value = nextResults
+      testingKeySeqs.value = nextTesting
+      if (nextSelected) selectedTestModelByKey.value = nextSelected
+    }
+
     const resetFormTransientState = () => {
+      invalidateFormSession()
       quickModelInput.value = ''
       discoveredModels.value = []
       pickerOpen.value = false
@@ -233,6 +267,18 @@ export const LkAiProviderManager = defineComponent({
         ])
         providers.value = nextProviders
         routes.value = nextRoutes
+        const liveKeyIds = new Set(nextProviders.flatMap((p) => p.keys.map((k) => k.id)))
+        const staleIds = new Set<string>()
+        for (const id of Object.keys(keyTestResults.value)) {
+          if (!liveKeyIds.has(id)) staleIds.add(id)
+        }
+        for (const id of Object.keys(selectedTestModelByKey.value)) {
+          if (!liveKeyIds.has(id)) staleIds.add(id)
+        }
+        for (const id of Object.keys(testingKeySeqs.value)) {
+          if (!liveKeyIds.has(id)) staleIds.add(id)
+        }
+        if (staleIds.size > 0) invalidateKeyTests([...staleIds], true)
         emit('updated', nextProviders)
       } catch (err) {
         notice.value = { tone: 'err', message: errorMessage(err) }
@@ -251,6 +297,7 @@ export const LkAiProviderManager = defineComponent({
       const prevPreset = PROVIDER_PRESETS[providerPreset.value]
       providerPreset.value = presetId
       if (mode === 'create-provider') {
+        invalidateFormSession()
         providerBaseUrl.value = preset.baseUrl
         providerName.value = presetId === 'custom' ? '' : preset.label
         keyProtocol.value = preset.defaultProtocol
@@ -428,6 +475,8 @@ export const LkAiProviderManager = defineComponent({
         }
       }
 
+      const session = formSessionSeq
+      const reqSeq = ++discoverSeq
       discovering.value = true
       formError.value = ''
       try {
@@ -445,13 +494,17 @@ export const LkAiProviderManager = defineComponent({
                 protocol: keyProtocol.value,
               },
         )
+        if (session !== formSessionSeq || reqSeq !== discoverSeq || !formDialogOpen.value) return
         discoveredModels.value = res.models
         pickerOpen.value = true
         pickerSearch.value = ''
       } catch (err) {
+        if (session !== formSessionSeq || reqSeq !== discoverSeq || !formDialogOpen.value) return
         formError.value = errorMessage(err)
       } finally {
-        discovering.value = false
+        if (session === formSessionSeq && reqSeq === discoverSeq) {
+          discovering.value = false
+        }
       }
     }
 
@@ -479,10 +532,12 @@ export const LkAiProviderManager = defineComponent({
       }
 
       const targetProtocol = targetDraft.protocol || keyProtocol.value
+      const session = formSessionSeq
+      const reqSeq = ++dialogTestSeq
       dialogTesting.value = true
       formError.value = ''
       try {
-        dialogTestResult.value = await props.client.testConnection(
+        const result = await props.client.testConnection(
           isEditKey
             ? {
                 key_id: editingKeyId.value!,
@@ -498,7 +553,10 @@ export const LkAiProviderManager = defineComponent({
                 model: targetDraft.id,
               },
         )
+        if (session !== formSessionSeq || reqSeq !== dialogTestSeq || !formDialogOpen.value) return
+        dialogTestResult.value = result
       } catch (err) {
+        if (session !== formSessionSeq || reqSeq !== dialogTestSeq || !formDialogOpen.value) return
         dialogTestResult.value = {
           ok: false,
           model: targetDraft.id,
@@ -507,7 +565,9 @@ export const LkAiProviderManager = defineComponent({
           message: errorMessage(err),
         }
       } finally {
-        dialogTesting.value = false
+        if (session === formSessionSeq && reqSeq === dialogTestSeq) {
+          dialogTesting.value = false
+        }
       }
     }
 
@@ -590,9 +650,7 @@ export const LkAiProviderManager = defineComponent({
             default_model_id: defaultModelId,
           }
           await props.client.updateKey(editingKeyId.value, payload)
-          const nextResults = { ...keyTestResults.value }
-          delete nextResults[editingKeyId.value]
-          keyTestResults.value = nextResults
+          invalidateKeyTests([editingKeyId.value], false)
           notice.value = { tone: 'ok', message: '密钥已更新。' }
         } else {
           await props.client.createKey(formProviderId.value, {
@@ -606,7 +664,7 @@ export const LkAiProviderManager = defineComponent({
           })
           notice.value = { tone: 'ok', message: '密钥已添加。' }
         }
-        formDialogOpen.value = false
+        closeFormDialog()
         await refresh()
       } catch (err) {
         formError.value = errorMessage(err)
@@ -639,16 +697,14 @@ export const LkAiProviderManager = defineComponent({
       confirmLoading.value = true
       try {
         if (target.kind === 'provider') {
+          const childKeyIds =
+            providers.value.find((p) => p.id === target.id)?.keys.map((k) => k.id) ?? []
           await props.client.deleteProvider(target.id)
+          invalidateKeyTests(childKeyIds, true)
           notice.value = { tone: 'ok', message: '供应商已删除。' }
         } else {
           await props.client.deleteKey(target.id)
-          const nextResults = { ...keyTestResults.value }
-          delete nextResults[target.id]
-          keyTestResults.value = nextResults
-          const nextSelected = { ...selectedTestModelByKey.value }
-          delete nextSelected[target.id]
-          selectedTestModelByKey.value = nextSelected
+          invalidateKeyTests([target.id], true)
           notice.value = { tone: 'ok', message: '密钥已删除。' }
         }
         confirmState.value = null
@@ -662,11 +718,17 @@ export const LkAiProviderManager = defineComponent({
 
     const handleTestKey = async (key: AiProviderKey) => {
       const targetModelId = getActiveTestModelId(key)
-      testingKeyId.value = key.id
+      const reqSeq = ++keyTestSeqCounter
+      keyTestSeqByKey.set(key.id, reqSeq)
+      testingKeySeqs.value = { ...testingKeySeqs.value, [key.id]: reqSeq }
       try {
         const result = await props.client.testKey(key.id, targetModelId)
+        const keyStillExists = providers.value.some((p) => p.keys.some((k) => k.id === key.id))
+        if (keyTestSeqByKey.get(key.id) !== reqSeq || !keyStillExists) return
         keyTestResults.value = { ...keyTestResults.value, [key.id]: result }
       } catch (err) {
+        const keyStillExists = providers.value.some((p) => p.keys.some((k) => k.id === key.id))
+        if (keyTestSeqByKey.get(key.id) !== reqSeq || !keyStillExists) return
         const targetEntry = key.models.find((m) => m.id === targetModelId)
         keyTestResults.value = {
           ...keyTestResults.value,
@@ -679,7 +741,11 @@ export const LkAiProviderManager = defineComponent({
           },
         }
       } finally {
-        testingKeyId.value = null
+        if (testingKeySeqs.value[key.id] === reqSeq) {
+          const nextTesting = { ...testingKeySeqs.value }
+          delete nextTesting[key.id]
+          testingKeySeqs.value = nextTesting
+        }
       }
     }
 
@@ -744,7 +810,7 @@ export const LkAiProviderManager = defineComponent({
 
     const renderKeyRow = (provider: AiProvider, key: AiProviderKey) => {
       const editable = canEditProvider(provider)
-      const isTesting = testingKeyId.value === key.id
+      const isTesting = testingKeySeqs.value[key.id] !== undefined
       const activeTestModel = getActiveTestModelId(key)
       const defaultModelId = key.default_model_id ?? key.models[0]?.id ?? null
       const testResult = keyTestResults.value[key.id]
@@ -923,10 +989,17 @@ export const LkAiProviderManager = defineComponent({
           { class: 'lk-ai-routes__list' },
           (props.features ?? []).map((feat) => {
             const route = routeMap.value.get(feat.feature)
-            const value =
-              route?.key_id && route?.model_id
-                ? formatModelChoiceValue(route.key_id, route.model_id)
-                : null
+            let value: string | null = null
+            if (route?.key_id) {
+              const boundKey = providers.value
+                .flatMap((p) => p.keys)
+                .find((k) => k.id === route.key_id)
+              const effectiveModelId =
+                route.model_id ?? boundKey?.default_model_id ?? boundKey?.models[0]?.id ?? null
+              if (effectiveModelId) {
+                value = formatModelChoiceValue(route.key_id, effectiveModelId)
+              }
+            }
             return h('div', { key: feat.feature, class: 'lk-ai-routes__row', 'data-feature': feat.feature }, [
               h('div', { class: 'lk-ai-routes__meta' }, [
                 h('div', { class: 'lk-ai-routes__label' }, feat.label),
@@ -1029,7 +1102,10 @@ export const LkAiProviderManager = defineComponent({
           width: '600px',
           busy: saving.value,
           teleportTo: props.teleportTo,
-          'onUpdate:open': (open: boolean) => { formDialogOpen.value = open },
+          'onUpdate:open': (open: boolean) => {
+            if (!open) closeFormDialog()
+            else formDialogOpen.value = true
+          },
         },
         {
           default: () =>
@@ -1315,7 +1391,7 @@ export const LkAiProviderManager = defineComponent({
                     variant: 'secondary',
                     disabled: saving.value,
                     'data-action': 'dialog-cancel',
-                    onClick: () => { formDialogOpen.value = false },
+                    onClick: closeFormDialog,
                   },
                   () => '取消',
                 ),
