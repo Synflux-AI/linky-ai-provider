@@ -1,4 +1,4 @@
-import { type AiProtocol, type AiTestKeyResult } from '../core/index.js';
+import { type AiModelEntry, type AiProtocol, type AiTestKeyResult } from '../core/index.js';
 export interface ChatMessage {
     role: 'system' | 'user' | 'assistant';
     content: string;
@@ -34,5 +34,15 @@ export interface TestModelKeyOptions {
     allowLocal?: boolean;
     allowedHosts?: readonly string[];
 }
+export interface DiscoverModelsOptions {
+    baseUrl: string;
+    apiKey: string;
+    protocol?: AiProtocol;
+    timeoutMs?: number;
+    fetcher?: typeof fetch;
+    allowLocal?: boolean;
+    allowedHosts?: readonly string[];
+}
 export declare function invokeModel(options: InvokeModelOptions): Promise<InvokeModelResult>;
+export declare function discoverModels(options: DiscoverModelsOptions): Promise<AiModelEntry[]>;
 export declare function testModelKey(options: TestModelKeyOptions): Promise<AiTestKeyResult>;

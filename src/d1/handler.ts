@@ -1,4 +1,9 @@
-import type { AiProviderInput, AiProviderKeyInput } from '../core/index.js'
+import type {
+  AiDiscoverModelsInput,
+  AiProviderInput,
+  AiProviderKeyInput,
+  AiTestConnectionInput,
+} from '../core/index.js'
 import { AiProviderError, type D1AiProviderStore } from './store.js'
 
 export interface AiProviderRequestContext {
@@ -144,6 +149,21 @@ export async function handleAiProviderRequest(
         return jsonResponse(await store.deleteKey(keyId, scope))
       }
       return jsonResponse({ error: '不支持的请求方法。' }, 405)
+    }
+
+    if (path === '/models/discover') {
+      if (method !== 'POST') return jsonResponse({ error: '不支持的请求方法。' }, 405)
+      requireManage(ctx)
+      const body = await readJsonBody(req)
+      const models = await store.discoverModels(body as unknown as AiDiscoverModelsInput, scope, ctx.fetcher)
+      return jsonResponse({ models })
+    }
+
+    if (path === '/test') {
+      if (method !== 'POST') return jsonResponse({ error: '不支持的请求方法。' }, 405)
+      requireManage(ctx)
+      const body = await readJsonBody(req)
+      return jsonResponse(await store.testConnection(body as unknown as AiTestConnectionInput, scope, ctx.fetcher))
     }
 
     if (path === '/routes') {

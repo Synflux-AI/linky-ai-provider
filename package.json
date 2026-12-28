@@ -1,6 +1,6 @@
 {
   "name": "@linky/ai-provider",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Framework-agnostic multi-protocol AI provider toolkit (core, Web Standard client, D1 adapter, Vue 3 UI, contracts)",
   "type": "module",
   "license": "MIT",

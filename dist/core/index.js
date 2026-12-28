@@ -10,6 +10,12 @@ export const AI_PROTOCOL_LABELS = {
     gemini_v1beta: 'Gemini v1beta',
     openai_chat: 'OpenAI Chat Completions',
 };
+export const AI_PROTOCOL_SHORT_LABELS = {
+    openai_responses: 'Responses',
+    anthropic_messages: 'Messages',
+    gemini_v1beta: 'Gemini',
+    openai_chat: 'Chat',
+};
 export const PROVIDER_PRESET_IDS = [
     'linkyrouter',
     'openai',
@@ -66,6 +72,23 @@ export const PROVIDER_PRESETS = {
         sampleModels: [],
     },
 };
+export function inferProtocolForModel(modelId, fallback = 'openai_chat') {
+    const trimmed = modelId.trim().toLowerCase();
+    if (!trimmed)
+        return fallback;
+    const slashIdx = trimmed.lastIndexOf('/');
+    const bare = slashIdx >= 0 ? trimmed.slice(slashIdx + 1) : trimmed;
+    if (!bare)
+        return fallback;
+    if (/^claude(?:$|[-._])/.test(bare))
+        return 'anthropic_messages';
+    if (/^gemini(?:$|[-._])/.test(bare))
+        return 'gemini_v1beta';
+    if (/^(?:gpt-|o[134](?:$|[-._])|codex(?:$|[-._]))/.test(bare)) {
+        return 'openai_responses';
+    }
+    return fallback;
+}
 export function isAiProtocol(value) {
     return typeof value === 'string' && AI_PROTOCOLS.includes(value);
 }
@@ -165,12 +188,25 @@ export function parseModelChoiceValue(value) {
 }
 export function buildModelChoices(providers) {
     const choices = [];
-    for (const provider of providers) {
-        for (const key of provider.keys) {
+    const activeProviders = providers.filter((p) => p.keys.some((k) => k.models.length > 0));
+    const multiProvider = activeProviders.length > 1;
+    for (const provider of activeProviders) {
+        const activeKeys = provider.keys.filter((k) => k.models.length > 0);
+        const multiKey = activeKeys.length > 1;
+        for (const key of activeKeys) {
             const defaultModelId = key.default_model_id ?? key.models[0]?.id ?? null;
             for (const model of key.models) {
                 const modelLabel = model.label?.trim() || model.id;
+                const protocol = model.protocol ?? key.default_protocol;
+                const shortProtocol = AI_PROTOCOL_SHORT_LABELS[protocol];
                 const isDefault = key.is_default && model.id === defaultModelId;
+                const label = multiProvider && multiKey
+                    ? `${modelLabel} · ${provider.name} / ${key.label} · ${shortProtocol}`
+                    : multiProvider
+                        ? `${modelLabel} · ${provider.name} · ${shortProtocol}`
+                        : multiKey
+                            ? `${modelLabel} · ${key.label} · ${shortProtocol}`
+                            : `${modelLabel} · ${shortProtocol}`;
                 choices.push({
                     value: formatModelChoiceValue(key.id, model.id),
                     keyId: key.id,
@@ -179,8 +215,8 @@ export function buildModelChoices(providers) {
                     keyLabel: key.label,
                     modelId: model.id,
                     modelLabel,
-                    label: `${provider.name} / ${modelLabel} (${key.label})`,
-                    protocol: model.protocol ?? key.default_protocol,
+                    label,
+                    protocol,
                     isDefault,
                 });
             }
@@ -246,7 +282,10 @@ export function createHttpAiProviderClient(basePath, fetcher = fetch) {
             return res.providers;
         },
         createProvider(input) {
-            return request('/providers', { method: 'POST', body: JSON.stringify(input) });
+            return request('/providers', {
+                method: 'POST',
+                body: JSON.stringify(input),
+            });
         },
         updateProvider(id, input) {
             return request(`/providers/${encodeURIComponent(id)}`, {
@@ -276,6 +315,18 @@ export function createHttpAiProviderClient(basePath, fetcher = fetch) {
             return request(`/keys/${encodeURIComponent(keyId)}/test`, {
                 method: 'POST',
                 body: JSON.stringify(modelId ? { modelId } : {}),
+            });
+        },
+        discoverModels(input) {
+            return request('/models/discover', {
+                method: 'POST',
+                body: JSON.stringify(input),
+            });
+        },
+        testConnection(input) {
+            return request('/test', {
+                method: 'POST',
+                body: JSON.stringify(input),
             });
         },
         async listRoutes() {

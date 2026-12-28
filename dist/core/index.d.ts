@@ -1,6 +1,7 @@
 export declare const AI_PROTOCOLS: readonly ['openai_responses', 'anthropic_messages', 'gemini_v1beta', 'openai_chat'];
 export type AiProtocol = (typeof AI_PROTOCOLS)[number];
 export declare const AI_PROTOCOL_LABELS: Readonly<Record<AiProtocol, string>>;
+export declare const AI_PROTOCOL_SHORT_LABELS: Readonly<Record<AiProtocol, string>>;
 export declare const PROVIDER_PRESET_IDS: readonly ['linkyrouter', 'openai', 'anthropic', 'gemini', 'custom'];
 export type ProviderPresetId = (typeof PROVIDER_PRESET_IDS)[number];
 export type ProviderVisibility = 'team' | 'private';
@@ -48,15 +49,29 @@ export interface AiProviderInput {
     preset?: ProviderPresetId;
     base_url: string;
     visibility?: ProviderVisibility;
+    initial_key?: AiProviderKeyInput;
 }
 export interface AiProviderKeyInput {
-    label: string;
+    label?: string;
     api_key?: string;
     default_protocol: AiProtocol;
     base_url_override?: string | null;
     models: AiModelEntry[];
     is_default?: boolean;
     default_model_id?: string | null;
+}
+export interface AiDiscoverModelsInput {
+    key_id?: string;
+    api_key?: string;
+    base_url?: string;
+    protocol?: AiProtocol;
+}
+export interface AiTestConnectionInput {
+    key_id?: string;
+    api_key?: string;
+    base_url?: string;
+    protocol?: AiProtocol;
+    model?: string;
 }
 export interface AiFeatureDefinition {
     feature: string;
@@ -92,6 +107,7 @@ export interface AiProviderClient {
     listProviders(): Promise<AiProvider[]>;
     createProvider(input: AiProviderInput): Promise<{
         id: string;
+        key_id?: string;
     }>;
     updateProvider(id: string, input: Partial<AiProviderInput>): Promise<{
         id: string;
@@ -109,12 +125,17 @@ export interface AiProviderClient {
         ok: true;
     }>;
     testKey(keyId: string, modelId?: string): Promise<AiTestKeyResult>;
+    discoverModels(input: AiDiscoverModelsInput): Promise<{
+        models: AiModelEntry[];
+    }>;
+    testConnection(input: AiTestConnectionInput): Promise<AiTestKeyResult>;
     listRoutes(): Promise<AiFeatureRoute[]>;
     setRoute(feature: string, route: {
         key_id: string | null;
         model_id: string | null;
     }): Promise<AiFeatureRoute>;
 }
+export declare function inferProtocolForModel(modelId: string, fallback?: AiProtocol): AiProtocol;
 export declare function isAiProtocol(value: unknown): value is AiProtocol;
 export declare function isProviderPresetId(value: unknown): value is ProviderPresetId;
 export declare function isProviderVisibility(value: unknown): value is ProviderVisibility;

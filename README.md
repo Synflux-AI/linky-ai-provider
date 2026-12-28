@@ -5,7 +5,7 @@ Framework-agnostic multi-protocol AI provider toolkit (`core`, Web Standard clie
 ## Install
 
 ```bash
-bun add @linky/ai-provider@github:Synflux-AI/linky-ai-provider#v0.1.0
+bun add @linky/ai-provider@github:Synflux-AI/linky-ai-provider#v0.2.0
 ```
 
 For Vue 3 UI components, also install optional peer dependencies:
@@ -18,10 +18,10 @@ bun add vue @linky/ui@github:Synflux-AI/linky-ui#v0.6.0
 
 | Export | Runtime | Purpose |
 | --- | --- | --- |
-| `@linky/ai-provider/core` | Browser / Worker / Bun / Node | Protocol constants, presets, public DTO types, key masking, model validation, choice & route helpers, HTTP client |
-| `@linky/ai-provider/server` | Web Standard (`fetch`, `crypto.subtle`) | SSRF URL validator, HKDF-SHA256 + AES-256-GCM key encryption, 4-protocol `invokeModel` & `testModelKey` |
-| `@linky/ai-provider/d1` | Cloudflare D1 / SQLite | Idempotent schema DDL, structural D1 store CRUD, visibility scoping, route resolution, Web Standard HTTP router |
-| `@linky/ai-provider/vue` | Vue 3.5+ & `@linky/ui/vue` | `<LkAiProviderManager>` and `<LkAiModelSelect>` render-function components |
+| `@linky/ai-provider/core` | Browser / Worker / Bun / Node | Protocol constants (`AI_PROTOCOL_SHORT_LABELS`), `inferProtocolForModel`, presets, public DTO types (`initial_key`, optional key `label`), key masking, model validation, compact choice & route helpers, HTTP client (`discoverModels`, `testConnection`) |
+| `@linky/ai-provider/server` | Web Standard (`fetch`, `crypto.subtle`) | SSRF URL validator, HKDF-SHA256 + AES-256-GCM key encryption, 4-protocol `invokeModel`, `discoverModels`, & `testModelKey` |
+| `@linky/ai-provider/d1` | Cloudflare D1 / SQLite | Idempotent schema DDL, structural D1 store CRUD (atomic `initial_key`, `discoverModels`, `testConnection`), visibility scoping, route resolution, Web Standard HTTP router (`POST /models/discover`, `POST /test`) |
+| `@linky/ai-provider/vue` | Vue 3.5+ & `@linky/ui/vue` | `<LkAiProviderManager>` (1-step create, preset chips, quick add, searchable model picker, inline test results) and `<LkAiModelSelect>` |
 | `@linky/ai-provider/vue.css` | CSS | Flat light workbench styles driven by `--lk-*` design tokens |
 | `@linky/ai-provider/contracts` | Any | Typed REST endpoint, error code, and UI invariant registry (`contracts/README.md`, `contracts/api.md`) |
 

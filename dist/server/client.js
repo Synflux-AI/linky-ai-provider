@@ -1,9 +1,12 @@
-import { isAiProtocol } from '../core/index.js';
+import { inferProtocolForModel, isAiProtocol, } from '../core/index.js';
 import { validateProviderUrl } from './ssrf.js';
 function redactSecret(message, secret) {
     if (!secret)
         return message;
     return message.split(secret).join('[REDACTED]');
+}
+function redactApiKey(message, rawKey) {
+    return redactSecret(redactSecret(message, rawKey), rawKey.trim());
 }
 function joinParts(parts) {
     if (!parts)
@@ -135,7 +138,7 @@ export async function invokeModel(options) {
         });
     }
     catch (err) {
-        const detail = err instanceof Error ? redactSecret(err.message, apiKey) : '网络异常';
+        const detail = err instanceof Error ? redactApiKey(err.message, options.apiKey) : '网络异常';
         throw new Error(`模型请求失败：${detail}`);
     }
     if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
@@ -222,10 +225,149 @@ export async function invokeModel(options) {
         }
     }
     const text = rawText.trim();
-    if (!text || text.includes(apiKey)) {
+    if (!text || text.includes(apiKey) || text.includes(options.apiKey)) {
         throw new Error('模型响应内容无效。');
     }
     return usage ? { text, usage, rawStatus: response.status } : { text, rawStatus: response.status };
+}
+export async function discoverModels(options) {
+    const apiKey = options.apiKey.trim();
+    if (!apiKey)
+        throw new Error('API Key 不能为空。');
+    if (options.protocol !== undefined && !isAiProtocol(options.protocol)) {
+        throw new Error('模型协议不受支持。');
+    }
+    const defaultProtocol = options.protocol ?? 'openai_chat';
+    const validated = validateProviderUrl(options.baseUrl, {
+        allowLocal: options.allowLocal,
+        allowedHosts: options.allowedHosts,
+    });
+    if (!validated.ok)
+        throw new Error(validated.error);
+    const root = validated.normalizedUrl.replace(/\/v1(?:beta)?$/i, '');
+    const fetcher = options.fetcher ?? fetch;
+    const timeoutMs = options.timeoutMs ?? 15000;
+    const deadline = Date.now() + timeoutMs;
+    const sendGet = async (url, headers) => {
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) {
+            throw new Error('拉取模型失败：请求超时。');
+        }
+        try {
+            return await fetcher(url, {
+                method: 'GET',
+                headers,
+                redirect: 'manual',
+                signal: AbortSignal.timeout(remainingMs),
+            });
+        }
+        catch (err) {
+            const detail = err instanceof Error ? redactApiKey(err.message, options.apiKey) : '网络异常';
+            throw new Error(`拉取模型失败：${detail}`);
+        }
+    };
+    let response;
+    if (defaultProtocol === 'gemini_v1beta') {
+        const headers = new Headers({ 'x-goog-api-key': apiKey });
+        response = await sendGet(`${root}/v1beta/models`, headers);
+    }
+    else if (defaultProtocol === 'anthropic_messages') {
+        const headers = new Headers({
+            'x-api-key': apiKey,
+            'anthropic-version': '2023-06-01',
+        });
+        response = await sendGet(`${root}/v1/models`, headers);
+        if (response.status === 401 || response.status === 403) {
+            await response.body?.cancel().catch(() => { });
+            const bearerHeaders = new Headers({ Authorization: `Bearer ${apiKey}` });
+            response = await sendGet(`${root}/v1/models`, bearerHeaders);
+        }
+    }
+    else {
+        const headers = new Headers({ Authorization: `Bearer ${apiKey}` });
+        response = await sendGet(`${root}/v1/models`, headers);
+    }
+    if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+        await response.body?.cancel().catch(() => { });
+        throw new Error(`拉取模型被重定向拦截 (${response.status})。`);
+    }
+    if (!response.ok) {
+        await response.body?.cancel().catch(() => { });
+        throw new Error(`拉取模型失败 (${response.status})。`);
+    }
+    let parsedJson;
+    try {
+        parsedJson = await response.json();
+    }
+    catch {
+        throw new Error('模型列表响应不是合法 JSON。');
+    }
+    if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) {
+        throw new Error('模型列表响应格式无效。');
+    }
+    const data = parsedJson;
+    const rawList = defaultProtocol === 'gemini_v1beta'
+        ? Array.isArray(data.models)
+            ? data.models
+            : []
+        : Array.isArray(data.data)
+            ? data.data
+            : Array.isArray(data.models)
+                ? data.models
+                : [];
+    const deduped = new Map();
+    for (const item of rawList) {
+        if (!item || typeof item !== 'object' || Array.isArray(item))
+            continue;
+        const record = item;
+        let rawId = '';
+        let rawLabel = '';
+        if (defaultProtocol === 'gemini_v1beta') {
+            const name = typeof record.name === 'string' ? record.name : typeof record.id === 'string' ? record.id : '';
+            rawId = name.trim().replace(/^models\//i, '');
+            rawLabel = typeof record.displayName === 'string' ? record.displayName : '';
+        }
+        else if (defaultProtocol === 'anthropic_messages') {
+            rawId = typeof record.id === 'string' ? record.id.trim() : '';
+            rawLabel =
+                typeof record.display_name === 'string'
+                    ? record.display_name
+                    : typeof record.label === 'string'
+                        ? record.label
+                        : '';
+        }
+        else {
+            const id = typeof record.id === 'string'
+                ? record.id
+                : typeof record.name === 'string'
+                    ? record.name.trim().replace(/^models\//i, '')
+                    : '';
+            rawId = id.trim();
+            rawLabel =
+                typeof record.display_name === 'string'
+                    ? record.display_name
+                    : typeof record.displayName === 'string'
+                        ? record.displayName
+                        : '';
+        }
+        if (!rawId ||
+            rawId.length > 256 ||
+            rawId.includes(apiKey) ||
+            rawId.includes(options.apiKey) ||
+            deduped.has(rawId)) {
+            continue;
+        }
+        const entry = { id: rawId };
+        const trimmedLabel = rawLabel.trim();
+        if (trimmedLabel && !trimmedLabel.includes(apiKey) && !trimmedLabel.includes(options.apiKey)) {
+            entry.label = trimmedLabel.slice(0, 128);
+        }
+        const inferred = inferProtocolForModel(rawId, defaultProtocol);
+        if (inferred !== defaultProtocol)
+            entry.protocol = inferred;
+        deduped.set(rawId, entry);
+    }
+    return [...deduped.values()].sort((a, b) => a.id.localeCompare(b.id)).slice(0, 500);
 }
 export async function testModelKey(options) {
     const start = Date.now();
@@ -246,8 +388,7 @@ export async function testModelKey(options) {
         };
     }
     catch (err) {
-        const cleanKey = options.apiKey.trim();
-        const rawMsg = err instanceof Error ? redactSecret(redactSecret(err.message, cleanKey), options.apiKey) : '';
+        const rawMsg = err instanceof Error ? redactApiKey(err.message, options.apiKey) : '';
         return {
             ok: false,
             model: options.model,
