@@ -1,7 +1,13 @@
-import { type AiModelEntry, type AiProtocol, type AiTestKeyResult } from '../core/index.js';
+import { type AiContentPart, type AiModelEntry, type AiProtocol, type AiStreamChunk, type AiTestKeyResult, type NormalizedAiUsage } from '../core/index.js';
+export declare class AiInvokeError extends Error {
+    readonly status: number;
+    readonly code: string;
+    readonly retryable: boolean;
+    constructor(status: number, code: string, message: string, retryable?: boolean);
+}
 export interface ChatMessage {
     role: 'system' | 'user' | 'assistant';
-    content: string;
+    content: string | readonly AiContentPart[];
 }
 export interface InvokeModelOptions {
     baseUrl: string;
@@ -14,6 +20,7 @@ export interface InvokeModelOptions {
     maxTokens?: number;
     temperature?: number;
     timeoutMs?: number;
+    signal?: AbortSignal;
     fetcher?: typeof fetch;
     allowLocal?: boolean;
     allowedHosts?: readonly string[];
@@ -22,7 +29,43 @@ export interface InvokeModelOptions {
 export interface InvokeModelResult {
     text: string;
     usage?: Record<string, unknown>;
+    normalizedUsage?: NormalizedAiUsage;
     rawStatus: number;
+}
+export interface InvokeJsonSchema {
+    name: string;
+    schema: Record<string, unknown>;
+    strict?: boolean;
+}
+export interface InvokeJsonOptions<T = unknown> extends InvokeModelOptions {
+    jsonSchema?: InvokeJsonSchema;
+    validate?: (parsed: unknown) => T;
+    maxFormatRetries?: number;
+}
+export interface InvokeJsonResult<T = unknown> {
+    data: T;
+    text: string;
+    usage?: Record<string, unknown>;
+    normalizedUsage?: NormalizedAiUsage;
+    rawStatus: number;
+    attempts: number;
+}
+export interface StreamModelOptions extends InvokeModelOptions {
+}
+export interface FallbackModelTarget {
+    baseUrl: string;
+    apiKey: string;
+    model: string;
+    protocol: AiProtocol;
+}
+export interface InvokeWithFallbackOptions extends Omit<InvokeModelOptions, 'baseUrl' | 'apiKey' | 'model' | 'protocol'> {
+    retryTransient?: boolean;
+    retryDelayMs?: number;
+}
+export interface InvokeWithFallbackResult<T extends FallbackModelTarget = FallbackModelTarget> extends InvokeModelResult {
+    resolved: T;
+    usedFallback: boolean;
+    latencyMs: number;
 }
 export interface TestModelKeyOptions {
     baseUrl: string;
@@ -44,5 +87,9 @@ export interface DiscoverModelsOptions {
     allowedHosts?: readonly string[];
 }
 export declare function invokeModel(options: InvokeModelOptions): Promise<InvokeModelResult>;
+export declare function invokeJson<T = unknown>(options: InvokeJsonOptions<T>): Promise<InvokeJsonResult<T>>;
+export declare function streamModel(options: StreamModelOptions): AsyncGenerator<AiStreamChunk>;
+export declare function createSseResponse(stream: AsyncGenerator<AiStreamChunk>): Response;
+export declare function invokeWithFallback<T extends FallbackModelTarget>(targets: readonly T[], options: InvokeWithFallbackOptions): Promise<InvokeWithFallbackResult<T>>;
 export declare function discoverModels(options: DiscoverModelsOptions): Promise<AiModelEntry[]>;
 export declare function testModelKey(options: TestModelKeyOptions): Promise<AiTestKeyResult>;

@@ -1,11 +1,13 @@
-import { type PropType } from 'vue';
-import { type LkSelectSize } from '@linky/ui/vue';
+import { type PropType, type VNode } from 'vue';
+import type { LkSelectSize } from '@linky/ui/vue';
 import { type AiModelChoice, type AiProvider } from '../core/index.js';
 export interface LkAiModelSelectProps {
     modelValue?: string | null;
     providers: readonly AiProvider[];
     allowDefault?: boolean;
     defaultLabel?: string;
+    allowNone?: boolean;
+    noneLabel?: string;
     placeholder?: string;
     size?: LkSelectSize;
     disabled?: boolean;
@@ -26,6 +28,14 @@ export declare const LkAiModelSelect: import("vue").DefineComponent<import("vue"
         default: boolean;
     };
     defaultLabel: {
+        type: StringConstructor;
+        default: undefined;
+    };
+    allowNone: {
+        type: BooleanConstructor;
+        default: boolean;
+    };
+    noneLabel: {
         type: StringConstructor;
         default: string;
     };
@@ -49,7 +59,7 @@ export declare const LkAiModelSelect: import("vue").DefineComponent<import("vue"
         type: PropType<string | false>;
         default: string;
     };
-}>, () => import("vue").VNode<import("vue").RendererNode, import("vue").RendererElement, {
+}>, () => VNode<import("vue").RendererNode, import("vue").RendererElement, {
     [key: string]: any;
 }>, {}, {}, {}, import("vue").ComponentOptionsMixin, import("vue").ComponentOptionsMixin, {
     'update:modelValue': (_value: string | null) => true;
@@ -69,6 +79,14 @@ export declare const LkAiModelSelect: import("vue").DefineComponent<import("vue"
         default: boolean;
     };
     defaultLabel: {
+        type: StringConstructor;
+        default: undefined;
+    };
+    allowNone: {
+        type: BooleanConstructor;
+        default: boolean;
+    };
+    noneLabel: {
         type: StringConstructor;
         default: string;
     };
@@ -100,6 +118,8 @@ export declare const LkAiModelSelect: import("vue").DefineComponent<import("vue"
     modelValue: string | null;
     allowDefault: boolean;
     defaultLabel: string;
+    allowNone: boolean;
+    noneLabel: string;
     placeholder: string;
     size: LkSelectSize;
     disabled: boolean;

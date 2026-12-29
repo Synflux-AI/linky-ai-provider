@@ -1,0 +1,12 @@
+import { type VNode } from 'vue';
+import type { ProviderPresetId } from '../core/index.js';
+export declare function renderProviderIcon(preset: ProviderPresetId, size?: number): VNode;
+export declare function renderCheckIcon(size?: number): VNode;
+export declare function renderAlertIcon(size?: number): VNode;
+export declare function renderPlugIcon(size?: number): VNode;
+export declare function renderExternalLinkIcon(size?: number): VNode;
+export declare function renderSearchIcon(size?: number): VNode;
+export declare function renderTrashIcon(size?: number): VNode;
+export declare function renderPlusIcon(size?: number): VNode;
+export declare function renderChevronRightIcon(size?: number, className?: string): VNode;
+export declare function renderChevronDownIcon(size?: number): VNode;
