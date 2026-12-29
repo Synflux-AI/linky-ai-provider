@@ -32,7 +32,12 @@ function getSafeManageHref(raw?: string): { href: string; external: boolean } | 
   if (!raw) return null
   const trimmed = raw.trim()
   if (!trimmed || /[\u0000-\u001f\u007f\s]/.test(trimmed)) return null
-  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+  if (
+    trimmed.startsWith('/') &&
+    !trimmed.startsWith('//') &&
+    !trimmed.startsWith('/\\') &&
+    !trimmed.includes('\\')
+  ) {
     return { href: trimmed, external: false }
   }
   try {

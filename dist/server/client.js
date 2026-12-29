@@ -182,7 +182,7 @@ function extractUpstreamErrorInfo(rawBody, rawApiKey) {
     }
     catch {
         if (!/^<(?:!doctype|html|head|body)\b/i.test(trimmed)) {
-            message = trimmed.replace(/\s+/g, ' ').slice(0, 200);
+            message = trimmed.replace(/\s+/g, ' ');
             parts.push(message);
         }
     }
@@ -277,8 +277,8 @@ function inferImageMimeFromUrl(url) {
     }
     return undefined;
 }
-function validateImageUrl(url, urlOpts) {
-    const checked = validateProviderUrl(url, urlOpts);
+function validateImageUrl(url) {
+    const checked = validateProviderUrl(url);
     if (!checked.ok) {
         throw new AiInvokeError(400, 'INVALID_IMAGE_URL', `图片地址无效：${checked.error}`, false);
     }
@@ -342,13 +342,13 @@ function buildConversation(options) {
         turns,
     };
 }
-function translateOpenAiResponsesParts(role, parts, urlOpts) {
+function translateOpenAiResponsesParts(role, parts) {
     return parts.map((part) => {
         if (part.type === 'text') {
             return { type: role === 'assistant' ? 'output_text' : 'input_text', text: part.text };
         }
         if (part.type === 'image_url') {
-            const checkedUrl = validateImageUrl(part.url, urlOpts);
+            const checkedUrl = validateImageUrl(part.url);
             const item = { type: 'input_image', image_url: checkedUrl };
             if (part.detail)
                 item.detail = part.detail;
@@ -358,13 +358,13 @@ function translateOpenAiResponsesParts(role, parts, urlOpts) {
         return { type: 'input_image', image_url: `data:${mediaType};base64,${data}` };
     });
 }
-function translateAnthropicParts(parts, urlOpts) {
+function translateAnthropicParts(parts) {
     return parts.map((part) => {
         if (part.type === 'text') {
             return { type: 'text', text: part.text };
         }
         if (part.type === 'image_url') {
-            const checkedUrl = validateImageUrl(part.url, urlOpts);
+            const checkedUrl = validateImageUrl(part.url);
             return { type: 'image', source: { type: 'url', url: checkedUrl } };
         }
         const { mediaType, data } = validateImageBase64(part.mediaType, part.data);
@@ -374,13 +374,13 @@ function translateAnthropicParts(parts, urlOpts) {
         };
     });
 }
-function translateGeminiParts(parts, urlOpts) {
+function translateGeminiParts(parts) {
     return parts.map((part) => {
         if (part.type === 'text') {
             return { text: part.text };
         }
         if (part.type === 'image_url') {
-            const checkedUrl = validateImageUrl(part.url, urlOpts);
+            const checkedUrl = validateImageUrl(part.url);
             const mimeType = inferImageMimeFromUrl(checkedUrl);
             return {
                 fileData: mimeType ? { fileUri: checkedUrl, mimeType } : { fileUri: checkedUrl },
@@ -390,13 +390,13 @@ function translateGeminiParts(parts, urlOpts) {
         return { inlineData: { mimeType: mediaType, data } };
     });
 }
-function translateOpenAiChatParts(parts, urlOpts) {
+function translateOpenAiChatParts(parts) {
     return parts.map((part) => {
         if (part.type === 'text') {
             return { type: 'text', text: part.text };
         }
         if (part.type === 'image_url') {
-            const checkedUrl = validateImageUrl(part.url, urlOpts);
+            const checkedUrl = validateImageUrl(part.url);
             const imageUrl = { url: checkedUrl };
             if (part.detail)
                 imageUrl.detail = part.detail;
@@ -428,7 +428,11 @@ function prepareProtocolRequest(options, extra) {
         throw new AiInvokeError(400, 'INVALID_URL', validated.error, false);
     const root = validated.normalizedUrl.replace(/\/v1(?:beta)?$/i, '');
     const { system: baseSystem, turns } = buildConversation(options);
-    const system = extra?.json && options.protocol === 'anthropic_messages'
+    const needsJsonContract = Boolean(extra?.json) &&
+        (options.protocol === 'anthropic_messages' ||
+            options.protocol === 'openai_chat' ||
+            (options.protocol === 'openai_responses' && !extra?.jsonSchema));
+    const system = needsJsonContract
         ? baseSystem
             ? `${baseSystem}\n\n${JSON_SYSTEM_CONTRACT}`
             : JSON_SYSTEM_CONTRACT
@@ -448,7 +452,7 @@ function prepareProtocolRequest(options, extra) {
                     role: turn.role,
                     content: typeof turn.content === 'string'
                         ? turn.content
-                        : translateOpenAiResponsesParts(turn.role === 'assistant' ? 'assistant' : 'user', turn.content, urlOpts),
+                        : translateOpenAiResponsesParts(turn.role === 'assistant' ? 'assistant' : 'user', turn.content),
                 }));
             body = { model, input };
             if (system)
@@ -484,7 +488,7 @@ function prepareProtocolRequest(options, extra) {
                     role: turn.role,
                     content: typeof turn.content === 'string'
                         ? turn.content
-                        : translateAnthropicParts(turn.content, urlOpts),
+                        : translateAnthropicParts(turn.content),
                 })),
             };
             if (system)
@@ -511,7 +515,7 @@ function prepareProtocolRequest(options, extra) {
                     role: turn.role === 'assistant' ? 'model' : 'user',
                     parts: typeof turn.content === 'string'
                         ? [{ text: turn.content }]
-                        : translateGeminiParts(turn.content, urlOpts),
+                        : translateGeminiParts(turn.content),
                 })),
             };
             if (system)
@@ -527,7 +531,7 @@ function prepareProtocolRequest(options, extra) {
                 role: turn.role,
                 content: typeof turn.content === 'string'
                     ? turn.content
-                    : translateOpenAiChatParts(turn.content, urlOpts),
+                    : translateOpenAiChatParts(turn.content),
             }));
             const messages = system
                 ? [{ role: 'system', content: system }, ...translatedTurns]
@@ -1007,7 +1011,7 @@ export async function* streamModel(options) {
                 break;
             if (!chunk.value)
                 continue;
-            sseBuffer += decoder.decode(chunk.value, { stream: true }).replace(/\r\n/g, '\n');
+            sseBuffer = (sseBuffer + decoder.decode(chunk.value, { stream: true })).replace(/\r\n/g, '\n');
             let boundaryIdx = sseBuffer.indexOf('\n\n');
             while (boundaryIdx !== -1) {
                 const rawBlock = sseBuffer.slice(0, boundaryIdx);
@@ -1027,7 +1031,7 @@ export async function* streamModel(options) {
                 boundaryIdx = sseBuffer.indexOf('\n\n');
             }
         }
-        sseBuffer += decoder.decode().replace(/\r\n/g, '\n');
+        sseBuffer = (sseBuffer + decoder.decode()).replace(/\r\n/g, '\n');
         const tail = sseBuffer.trim();
         if (tail) {
             const parsed = processEventBlock(tail);
@@ -1121,6 +1125,8 @@ export async function invokeWithFallback(targets, options) {
                 };
             }
             catch (err) {
+                if (options.signal?.aborted)
+                    throw err;
                 lastError = err;
                 const isRetryable = err instanceof AiInvokeError && err.retryable;
                 if (isRetryable && attempt < maxAttempts) {

@@ -448,18 +448,20 @@ describe('LkAiFeatureRouter', () => {
     expect(getLastSetRoute()?.route.enabled).toBe(false)
     expect(getLastSetRoute()?.route.fallback_key_id).toBe('k1')
 
-    // Unsafe javascript: href is suppressed
-    const unsafeRoot = mount(() =>
-      h(LkAiFeatureRouter, {
-        providers: multiModel,
-        routes: [],
-        features: [{ feature: 'x', label: 'X' }],
-        manageHref: 'javascript:alert(1)',
-        teleportTo: false,
-      }),
-    )
-    await flush()
-    expect(unsafeRoot.querySelector('[data-action="manage-providers"]')).toBeNull()
+    // Unsafe javascript: and backslash relative hrefs are suppressed
+    for (const badHref of ['javascript:alert(1)', '/\\evil.com', '/foo\\bar']) {
+      const unsafeRoot = mount(() =>
+        h(LkAiFeatureRouter, {
+          providers: multiModel,
+          routes: [],
+          features: [{ feature: 'x', label: 'X' }],
+          manageHref: badHref,
+          teleportTo: false,
+        }),
+      )
+      await flush()
+      expect(unsafeRoot.querySelector('[data-action="manage-providers"]'), badHref).toBeNull()
+    }
   })
 
   it('hides when zero models and no manageHref, or renders empty state when manageHref is valid', async () => {

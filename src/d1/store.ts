@@ -606,6 +606,9 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
       )
       .bind(now, id)
       .run()
+    if (existing.visibility === 'private') {
+      await db.prepare('DELETE FROM ai_usage_daily WHERE provider_id = ?1').bind(id).run()
+    }
     await db.prepare('DELETE FROM ai_providers WHERE id = ?1').bind(id).run()
     return { ok: true }
   }
@@ -671,7 +674,8 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
     const row = await db
       .prepare(
         `SELECT k.id, k.provider_id, k.label, k.api_key_enc, k.api_key_hint, k.default_protocol,
-                k.base_url_override, k.models_json, k.is_default, k.default_model_id, k.created_at, k.updated_at,
+                k.base_url_override, k.models_json, k.is_default, k.default_model_id, k.last_test_model,
+                k.created_at, k.updated_at,
                 p.base_url AS provider_base_url, p.visibility AS provider_visibility, p.created_by AS provider_created_by
          FROM ai_provider_keys k
          INNER JOIN ai_providers p ON p.id = k.provider_id
@@ -751,14 +755,27 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
     }
 
     const isDefault = input.is_default !== undefined ? (input.is_default ? 1 : 0) : existing.is_default
+    const shouldResetHealth =
+      Boolean(rawKey) ||
+      baseUrlOverride !== existing.base_url_override ||
+      defaultProtocol !== existing.default_protocol ||
+      (input.models !== undefined &&
+        Boolean(existing.last_test_model) &&
+        !models.some((item) => item.id === existing.last_test_model))
     const now = Date.now()
-    await db
-      .prepare(
-        `UPDATE ai_provider_keys
+    const updateSql = shouldResetHealth
+      ? `UPDATE ai_provider_keys
+         SET label = ?1, api_key_enc = ?2, api_key_hint = ?3, default_protocol = ?4,
+             base_url_override = ?5, models_json = ?6, is_default = ?7, default_model_id = ?8, updated_at = ?9,
+             last_test_ok = NULL, last_test_model = NULL, last_test_latency_ms = NULL,
+             last_test_message = NULL, last_tested_at = NULL
+         WHERE id = ?10`
+      : `UPDATE ai_provider_keys
          SET label = ?1, api_key_enc = ?2, api_key_hint = ?3, default_protocol = ?4,
              base_url_override = ?5, models_json = ?6, is_default = ?7, default_model_id = ?8, updated_at = ?9
-         WHERE id = ?10`,
-      )
+         WHERE id = ?10`
+    await db
+      .prepare(updateSql)
       .bind(
         label,
         apiKeyEnc,
@@ -1287,40 +1304,44 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
       .run()
   }
 
-  const getUsageSummary = async (days = 7, featurePrefix?: string): Promise<AiUsageSummary> => {
+  const getUsageSummary = async (
+    days = 7,
+    featurePrefix?: string,
+    scope?: AiProviderScope,
+  ): Promise<AiUsageSummary> => {
     const clampedDays = Math.min(90, Math.max(1, Math.floor(Number.isFinite(days) ? days : 7)))
     const startDate = utcDateString(-(clampedDays - 1))
     const trimmedPrefix = featurePrefix?.trim()
+    const conditions = ['u.date >= ?1']
+    const bindings: unknown[] = [startDate]
+    if (trimmedPrefix) {
+      conditions.push(`u.feature LIKE ?${bindings.length + 1} ESCAPE '\\'`)
+      bindings.push(`${trimmedPrefix.replace(/[\\%_]/g, '\\$&')}%`)
+    }
+    if (scope?.actorId) {
+      conditions.push(
+        `(p.id IS NULL OR p.visibility = 'team' OR p.created_by = ?${bindings.length + 1})`,
+      )
+      bindings.push(scope.actorId)
+    } else {
+      conditions.push(`(p.id IS NULL OR p.visibility = 'team')`)
+    }
 
-    const query = trimmedPrefix
-      ? db
-          .prepare(
-            `SELECT feature,
-                    SUM(requests) AS requests,
-                    SUM(errors) AS errors,
-                    SUM(input_tokens) AS input_tokens,
-                    SUM(output_tokens) AS output_tokens,
-                    SUM(cached_tokens) AS cached_tokens,
-                    SUM(total_latency_ms) AS total_latency_ms
-             FROM ai_usage_daily
-             WHERE date >= ?1 AND feature LIKE ?2 ESCAPE '\\'
-             GROUP BY feature`,
-          )
-          .bind(startDate, `${trimmedPrefix.replace(/[\\%_]/g, '\\$&')}%`)
-      : db
-          .prepare(
-            `SELECT feature,
-                    SUM(requests) AS requests,
-                    SUM(errors) AS errors,
-                    SUM(input_tokens) AS input_tokens,
-                    SUM(output_tokens) AS output_tokens,
-                    SUM(cached_tokens) AS cached_tokens,
-                    SUM(total_latency_ms) AS total_latency_ms
-             FROM ai_usage_daily
-             WHERE date >= ?1
-             GROUP BY feature`,
-          )
-          .bind(startDate)
+    const query = db
+      .prepare(
+        `SELECT u.feature,
+                SUM(u.requests) AS requests,
+                SUM(u.errors) AS errors,
+                SUM(u.input_tokens) AS input_tokens,
+                SUM(u.output_tokens) AS output_tokens,
+                SUM(u.cached_tokens) AS cached_tokens,
+                SUM(u.total_latency_ms) AS total_latency_ms
+         FROM ai_usage_daily u
+         LEFT JOIN ai_providers p ON p.id = u.provider_id
+         WHERE ${conditions.join(' AND ')}
+         GROUP BY u.feature`,
+      )
+      .bind(...bindings)
 
     const rows = (await query.all<UsageAggregateRow>()).results ?? []
     let totalRequests = 0

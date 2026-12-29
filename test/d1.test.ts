@@ -1101,6 +1101,103 @@ describe('handleAiProviderRequest', () => {
     const wildSummary = await store.getUsageSummary(7, '%')
     expect(wildSummary.totalRequests).toBe(0)
 
+    // Private provider usage isolation & cleanup on deleteProvider
+    const priv = await store.createProvider(
+      {
+        name: 'Alice Private Usage',
+        preset: 'openai',
+        base_url: 'https://api.openai.com',
+        visibility: 'private',
+      },
+      { actorId: 'alice' },
+    )
+    await store.recordUsage({
+      feature: 'crm:private',
+      providerId: priv.id,
+      modelId: 'gpt-4.1',
+      ok: true,
+      latencyMs: 150,
+      inputTokens: 40,
+      outputTokens: 10,
+      date: today,
+    })
+
+    const aliceUsageRes = await handleAiProviderRequest(
+      new Request('https://app.example.com/api/ai/usage?days=7&prefix=crm:'),
+      store,
+      { canManage: false, actorId: 'alice', basePath: '/api/ai' },
+    )
+    expect(((await aliceUsageRes!.json()) as { totalRequests: number }).totalRequests).toBe(3)
+
+    const bobUsageRes = await handleAiProviderRequest(
+      new Request('https://app.example.com/api/ai/usage?days=7&prefix=crm:'),
+      store,
+      { canManage: false, actorId: 'bob', basePath: '/api/ai' },
+    )
+    expect(((await bobUsageRes!.json()) as { totalRequests: number }).totalRequests).toBe(2)
+
+    const anonUsage = await store.getUsageSummary(7, 'crm:')
+    expect(anonUsage.totalRequests).toBe(2)
+
+    // Deleting private provider removes its usage rows; deleting team provider keeps team rows visible
+    await store.deleteProvider(priv.id, { actorId: 'alice' })
+    expect(sqlite.query('SELECT COUNT(*) AS c FROM ai_usage_daily WHERE provider_id = ?').get(priv.id)).toEqual({ c: 0 })
+    const afterPrivDelBob = await store.getUsageSummary(7, 'crm:', { actorId: 'bob' })
+    expect(afterPrivDelBob.totalRequests).toBe(2)
+
+    await store.deleteProvider(p1.id, { actorId: 'alice' })
+    const afterTeamDelBob = await store.getUsageSummary(7, 'crm:', { actorId: 'bob' })
+    expect(afterTeamDelBob.totalRequests).toBe(2)
+
+    // updateKey resets stale last_test_* only when connection/protocol/key or tested model changes
+    const healthProv = await store.createProvider(
+      {
+        name: 'Health Reset',
+        preset: 'openai',
+        base_url: 'https://api.openai.com',
+        initial_key: {
+          api_key: 'sk-reset-test-1111',
+          default_protocol: 'openai_responses',
+          models: [{ id: 'gpt-4.1' }, { id: 'gpt-4.1-mini' }],
+        },
+      },
+      { actorId: 'alice' },
+    )
+    const getHealthKey = async () =>
+      (await store.listProviders({ actorId: 'alice' })).find((p) => p.id === healthProv.id)!.keys[0]!
+    const seedHealth = async () => {
+      await store.testKey(
+        healthProv.key_id!,
+        'gpt-4.1',
+        { actorId: 'alice' },
+        (async (input: string | URL | Request) =>
+          String(input).endsWith('/v1/chat/completions')
+            ? Response.json({ choices: [{ message: { content: 'OK' } }] })
+            : Response.json({ output_text: 'OK' })) as unknown as typeof fetch,
+      )
+      expect((await getHealthKey()).last_test_ok).toBe(true)
+    }
+
+    await seedHealth()
+    await store.updateKey(healthProv.key_id!, { label: 'Renamed' }, { actorId: 'alice' })
+    expect((await getHealthKey()).last_test_ok).toBe(true)
+
+    await store.updateKey(healthProv.key_id!, { api_key: 'sk-reset-test-2222' }, { actorId: 'alice' })
+    expect((await getHealthKey()).last_test_ok).toBeNull()
+    expect((await getHealthKey()).last_test_model).toBeNull()
+
+    await seedHealth()
+    await store.updateKey(healthProv.key_id!, { base_url_override: 'https://api.openai.com/v1' }, { actorId: 'alice' })
+    expect((await getHealthKey()).last_test_ok).toBeNull()
+
+    await seedHealth()
+    await store.updateKey(healthProv.key_id!, { default_protocol: 'openai_chat' }, { actorId: 'alice' })
+    expect((await getHealthKey()).last_test_ok).toBeNull()
+
+    await seedHealth()
+    await store.updateKey(healthProv.key_id!, { models: [{ id: 'gpt-4.1-mini' }] }, { actorId: 'alice' })
+    expect((await getHealthKey()).last_test_ok).toBeNull()
+
     sqlite.close()
   })
 })

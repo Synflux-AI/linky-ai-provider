@@ -30,7 +30,7 @@ All paths below are relative to the host mount prefix (for example `/api/ai`). E
 | `GET` | `/routes` | No | `200 { routes: AiFeatureRoute[] }` | Lists visible feature-to-model routes including `fallback_key_id`, `fallback_model_id`, and `enabled` (never exposes another actor's private key route). |
 | `PUT` / `PATCH` | `/routes/:feature` | Yes | `200 AiFeatureRoute` | Body `{ key_id: string \| null, model_id?: string \| null, fallback_key_id?: string \| null, fallback_model_id?: string \| null, enabled?: boolean }`. Validates team-shared keys and model membership for both primary and fallback. |
 | `DELETE` | `/routes/:feature` | Yes | `200 { ok: true }` | Removes route so feature falls back to default model. |
-| `GET` | `/usage` | No | `200 AiUsageSummary` | Optional query `?days=7` (clamped `1..90`) and `?prefix=`. Returns aggregated `ai_usage_daily` totals, `successRate` (`0..1`), `avgLatencyMs`, and `byFeature`. |
+| `GET` | `/usage` | No | `200 AiUsageSummary` | Optional query `?days=7` (clamped `1..90`) and `?prefix=`. Returns aggregated `ai_usage_daily` totals scoped to `visibility = "team"` or `created_by = actorId` (private provider usage rows are removed when the private provider is deleted). |
 
 Unmatched paths return `null` from the D1 request handler so host routers can continue matching other routes.
 

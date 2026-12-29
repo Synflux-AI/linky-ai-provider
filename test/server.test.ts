@@ -1030,4 +1030,151 @@ describe('v0.3 server runtime primitives', () => {
     ])
     expect(authRes.usedFallback).toBe(true)
   })
+
+  it('isolates image_url SSRF/allowlist, redacts before 200-char truncate, adds OpenAI JSON contract, handles split CRLF SSE, and aborts fallback immediately', async () => {
+    // 1. validateImageUrl ignores provider allowLocal and allowedHosts
+    await expect(
+      invokeModel({
+        baseUrl: 'http://localhost:8787',
+        allowLocal: true,
+        apiKey: 'sk-local-img-123',
+        model: 'gpt-4o',
+        protocol: 'openai_chat',
+        messages: [{ role: 'user', content: [{ type: 'image_url', url: 'http://localhost:8787/a.png' }] }],
+        fetcher: (async () => Response.json({ choices: [{ message: { content: 'ok' } }] })) as unknown as typeof fetch,
+      }),
+    ).rejects.toMatchObject({ status: 400, code: 'INVALID_IMAGE_URL' })
+
+    const allowedCdnRes = await invokeModel({
+      baseUrl: 'https://api.openai.com',
+      allowedHosts: ['api.openai.com'],
+      apiKey: 'sk-cdn-img-123',
+      model: 'gpt-4o',
+      protocol: 'openai_chat',
+      messages: [{ role: 'user', content: [{ type: 'image_url', url: 'https://cdn.example.com/pic.png' }] }],
+      fetcher: (async () => Response.json({ choices: [{ message: { content: 'cdn-ok' } }] })) as unknown as typeof fetch,
+    })
+    expect(allowedCdnRes.text).toBe('cdn-ok')
+
+    // 2. Plain-text error redacts apiKey spanning across the 200-char truncation boundary
+    const boundarySecret = 'sk-boundary-secret-token-987654'
+    const rawBody = `${'a'.repeat(190)}${boundarySecret} trailing`
+    let caughtErr: unknown
+    try {
+      await invokeModel({
+        baseUrl: 'https://api.openai.com',
+        apiKey: boundarySecret,
+        model: 'gpt-4.1',
+        protocol: 'openai_responses',
+        userPrompt: 'hi',
+        fetcher: (async () => new Response(rawBody, { status: 500 })) as unknown as typeof fetch,
+      })
+    } catch (err) {
+      caughtErr = err
+    }
+    expect(caughtErr).toBeInstanceOf(AiInvokeError)
+    expect((caughtErr as AiInvokeError).message).not.toContain('sk-boundary')
+    expect((caughtErr as AiInvokeError).message).toContain('[REDACTED]')
+
+    const probe = await testModelKey({
+      baseUrl: 'https://api.openai.com',
+      apiKey: boundarySecret,
+      model: 'gpt-4.1',
+      protocol: 'openai_responses',
+      fetcher: (async () => new Response(rawBody, { status: 500 })) as unknown as typeof fetch,
+    })
+    expect(probe.ok).toBe(false)
+    expect(probe.message).not.toContain('sk-boundary')
+    expect(probe.message).toContain('[REDACTED]')
+
+    // 3. invokeJson appends JSON system contract for openai_chat & openai_responses without jsonSchema
+    const jsonBodies: Array<{ url: string; body: Record<string, unknown> }> = []
+    const jsonFetcher = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      jsonBodies.push({ url, body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown> })
+      if (url.endsWith('/v1/chat/completions')) {
+        return Response.json({ choices: [{ message: { content: '{"ok":true}' } }] })
+      }
+      return Response.json({ output_text: '{"ok":true}' })
+    }) as unknown as typeof fetch
+
+    await invokeJson({
+      baseUrl: 'https://api.openai.com',
+      apiKey: 'sk-json-zh',
+      model: 'gpt-4o',
+      protocol: 'openai_chat',
+      userPrompt: '提取联系人姓名和邮箱',
+      fetcher: jsonFetcher,
+    })
+    const chatSys = (jsonBodies[0]!.body.messages as Array<{ role: string; content: string }>)[0]!
+    expect(chatSys.role).toBe('system')
+    expect(chatSys.content.toLowerCase()).toContain('json')
+
+    await invokeJson({
+      baseUrl: 'https://api.openai.com',
+      apiKey: 'sk-json-zh',
+      model: 'gpt-4.1',
+      protocol: 'openai_responses',
+      userPrompt: '提取联系人姓名和邮箱',
+      fetcher: jsonFetcher,
+    })
+    expect(String(jsonBodies[1]!.body.instructions).toLowerCase()).toContain('json')
+
+    await invokeJson({
+      baseUrl: 'https://api.openai.com',
+      apiKey: 'sk-json-zh',
+      model: 'gpt-4.1',
+      protocol: 'openai_responses',
+      userPrompt: '提取联系人姓名和邮箱',
+      jsonSchema: { name: 'contact', schema: { type: 'object' } },
+      fetcher: jsonFetcher,
+    })
+    expect(jsonBodies[2]!.body.instructions).toBeUndefined()
+
+    // 4. streamModel preserves events when CRLF delimiter is split across chunks
+    const encoder = new TextEncoder()
+    const crlfStream = streamModel({
+      baseUrl: 'https://api.openai.com',
+      apiKey: 'sk-crlf-stream',
+      model: 'gpt-4o',
+      protocol: 'openai_chat',
+      userPrompt: 'hi',
+      fetcher: (async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"A"}}]}\r'))
+              controller.enqueue(encoder.encode('\n\r'))
+              controller.enqueue(encoder.encode('\ndata: {"choices":[{"delta":{"content":"B"}}]}\r\n\r\n'))
+              controller.close()
+            },
+          }),
+          { status: 200 },
+        )) as unknown as typeof fetch,
+    })
+    const crlfChunks = []
+    for await (const chunk of crlfStream) crlfChunks.push(chunk)
+    expect(crlfChunks[crlfChunks.length - 1]).toEqual({ type: 'done', text: 'AB' })
+
+    // 5. invokeWithFallback stops immediately when caller signal is aborted
+    const ac = new AbortController()
+    let calls = 0
+    const abortTargets = [
+      { baseUrl: 'https://api.openai.com', apiKey: 'sk-p1', model: 'gpt-4.1', protocol: 'openai_responses' as const },
+      { baseUrl: 'https://api.anthropic.com', apiKey: 'sk-p2', model: 'claude-sonnet-4-5', protocol: 'anthropic_messages' as const },
+    ]
+    await expect(
+      invokeWithFallback(abortTargets, {
+        userPrompt: 'hi',
+        signal: ac.signal,
+        retryDelayMs: 0,
+        fetcher: (async () => {
+          calls += 1
+          ac.abort()
+          throw new Error('aborted during fetch')
+        }) as unknown as typeof fetch,
+      }),
+    ).rejects.toMatchObject({ code: 'ABORTED', retryable: false })
+    expect(calls).toBe(1)
+  })
 })

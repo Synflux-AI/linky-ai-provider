@@ -202,7 +202,7 @@ export async function handleAiProviderRequest(req, store, ctx) {
                 days = Math.min(90, Math.max(1, Math.floor(parsed)));
             }
             const prefix = url.searchParams.get('prefix')?.trim() || undefined;
-            return jsonResponse(await store.getUsageSummary(days, prefix));
+            return jsonResponse(await store.getUsageSummary(days, prefix, scope));
         }
         return null;
     }

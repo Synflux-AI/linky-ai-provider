@@ -84,6 +84,6 @@ export declare function createD1AiProviderStore(db: D1DatabaseLike, options: D1A
     testConnection: (input: AiTestConnectionInput, scope?: AiProviderScope, fetcher?: typeof fetch) => Promise<AiTestKeyResult>;
     testKey: (keyId: string, modelId?: string, scope?: AiProviderScope, fetcher?: typeof fetch) => Promise<AiTestKeyResult>;
     recordUsage: (entry: RecordAiUsageInput) => Promise<void>;
-    getUsageSummary: (days?: number, featurePrefix?: string) => Promise<AiUsageSummary>;
+    getUsageSummary: (days?: number, featurePrefix?: string, scope?: AiProviderScope) => Promise<AiUsageSummary>;
 };
 export type D1AiProviderStore = ReturnType<typeof createD1AiProviderStore>;

@@ -309,7 +309,7 @@ function extractUpstreamErrorInfo(
     }
   } catch {
     if (!/^<(?:!doctype|html|head|body)\b/i.test(trimmed)) {
-      message = trimmed.replace(/\s+/g, ' ').slice(0, 200)
+      message = trimmed.replace(/\s+/g, ' ')
       parts.push(message)
     }
   }
@@ -407,8 +407,8 @@ function inferImageMimeFromUrl(url: string): string | undefined {
   return undefined
 }
 
-function validateImageUrl(url: string, urlOpts: UrlCheckOptions): string {
-  const checked = validateProviderUrl(url, urlOpts)
+function validateImageUrl(url: string): string {
+  const checked = validateProviderUrl(url)
   if (!checked.ok) {
     throw new AiInvokeError(400, 'INVALID_IMAGE_URL', `图片地址无效：${checked.error}`, false)
   }
@@ -482,14 +482,13 @@ function buildConversation(options: InvokeModelOptions): {
 function translateOpenAiResponsesParts(
   role: 'user' | 'assistant',
   parts: readonly AiContentPart[],
-  urlOpts: UrlCheckOptions,
 ): Array<Record<string, unknown>> {
   return parts.map((part) => {
     if (part.type === 'text') {
       return { type: role === 'assistant' ? 'output_text' : 'input_text', text: part.text }
     }
     if (part.type === 'image_url') {
-      const checkedUrl = validateImageUrl(part.url, urlOpts)
+      const checkedUrl = validateImageUrl(part.url)
       const item: Record<string, unknown> = { type: 'input_image', image_url: checkedUrl }
       if (part.detail) item.detail = part.detail
       return item
@@ -501,14 +500,13 @@ function translateOpenAiResponsesParts(
 
 function translateAnthropicParts(
   parts: readonly AiContentPart[],
-  urlOpts: UrlCheckOptions,
 ): Array<Record<string, unknown>> {
   return parts.map((part) => {
     if (part.type === 'text') {
       return { type: 'text', text: part.text }
     }
     if (part.type === 'image_url') {
-      const checkedUrl = validateImageUrl(part.url, urlOpts)
+      const checkedUrl = validateImageUrl(part.url)
       return { type: 'image', source: { type: 'url', url: checkedUrl } }
     }
     const { mediaType, data } = validateImageBase64(part.mediaType, part.data)
@@ -521,14 +519,13 @@ function translateAnthropicParts(
 
 function translateGeminiParts(
   parts: readonly AiContentPart[],
-  urlOpts: UrlCheckOptions,
 ): Array<Record<string, unknown>> {
   return parts.map((part) => {
     if (part.type === 'text') {
       return { text: part.text }
     }
     if (part.type === 'image_url') {
-      const checkedUrl = validateImageUrl(part.url, urlOpts)
+      const checkedUrl = validateImageUrl(part.url)
       const mimeType = inferImageMimeFromUrl(checkedUrl)
       return {
         fileData: mimeType ? { fileUri: checkedUrl, mimeType } : { fileUri: checkedUrl },
@@ -541,14 +538,13 @@ function translateGeminiParts(
 
 function translateOpenAiChatParts(
   parts: readonly AiContentPart[],
-  urlOpts: UrlCheckOptions,
 ): Array<Record<string, unknown>> {
   return parts.map((part) => {
     if (part.type === 'text') {
       return { type: 'text', text: part.text }
     }
     if (part.type === 'image_url') {
-      const checkedUrl = validateImageUrl(part.url, urlOpts)
+      const checkedUrl = validateImageUrl(part.url)
       const imageUrl: Record<string, unknown> = { url: checkedUrl }
       if (part.detail) imageUrl.detail = part.detail
       return { type: 'image_url', image_url: imageUrl }
@@ -582,12 +578,16 @@ function prepareProtocolRequest(
 
   const root = validated.normalizedUrl.replace(/\/v1(?:beta)?$/i, '')
   const { system: baseSystem, turns } = buildConversation(options)
-  const system =
-    extra?.json && options.protocol === 'anthropic_messages'
-      ? baseSystem
-        ? `${baseSystem}\n\n${JSON_SYSTEM_CONTRACT}`
-        : JSON_SYSTEM_CONTRACT
-      : baseSystem
+  const needsJsonContract =
+    Boolean(extra?.json) &&
+    (options.protocol === 'anthropic_messages' ||
+      options.protocol === 'openai_chat' ||
+      (options.protocol === 'openai_responses' && !extra?.jsonSchema))
+  const system = needsJsonContract
+    ? baseSystem
+      ? `${baseSystem}\n\n${JSON_SYSTEM_CONTRACT}`
+      : JSON_SYSTEM_CONTRACT
+    : baseSystem
   const headers = new Headers({ 'Content-Type': 'application/json' })
   const maxTokens = options.test ? 16 : options.maxTokens
 
@@ -610,7 +610,6 @@ function prepareProtocolRequest(
                   : translateOpenAiResponsesParts(
                       turn.role === 'assistant' ? 'assistant' : 'user',
                       turn.content,
-                      urlOpts,
                     ),
             }))
       body = { model, input }
@@ -644,7 +643,7 @@ function prepareProtocolRequest(
           content:
             typeof turn.content === 'string'
               ? turn.content
-              : translateAnthropicParts(turn.content, urlOpts),
+              : translateAnthropicParts(turn.content),
         })),
       }
       if (system) body.system = system
@@ -666,7 +665,7 @@ function prepareProtocolRequest(
           parts:
             typeof turn.content === 'string'
               ? [{ text: turn.content }]
-              : translateGeminiParts(turn.content, urlOpts),
+              : translateGeminiParts(turn.content),
         })),
       }
       if (system) body.systemInstruction = { parts: [{ text: system }] }
@@ -681,7 +680,7 @@ function prepareProtocolRequest(
         content:
           typeof turn.content === 'string'
             ? turn.content
-            : translateOpenAiChatParts(turn.content, urlOpts),
+            : translateOpenAiChatParts(turn.content),
       }))
       const messages = system
         ? [{ role: 'system', content: system }, ...translatedTurns]
@@ -1183,7 +1182,7 @@ export async function* streamModel(options: StreamModelOptions): AsyncGenerator<
 
       if (chunk.done) break
       if (!chunk.value) continue
-      sseBuffer += decoder.decode(chunk.value, { stream: true }).replace(/\r\n/g, '\n')
+      sseBuffer = (sseBuffer + decoder.decode(chunk.value, { stream: true })).replace(/\r\n/g, '\n')
 
       let boundaryIdx = sseBuffer.indexOf('\n\n')
       while (boundaryIdx !== -1) {
@@ -1205,7 +1204,7 @@ export async function* streamModel(options: StreamModelOptions): AsyncGenerator<
       }
     }
 
-    sseBuffer += decoder.decode().replace(/\r\n/g, '\n')
+    sseBuffer = (sseBuffer + decoder.decode()).replace(/\r\n/g, '\n')
     const tail = sseBuffer.trim()
     if (tail) {
       const parsed = processEventBlock(tail)
@@ -1310,6 +1309,7 @@ export async function invokeWithFallback<T extends FallbackModelTarget>(
           latencyMs: Date.now() - start,
         }
       } catch (err) {
+        if (options.signal?.aborted) throw err
         lastError = err
         const isRetryable = err instanceof AiInvokeError && err.retryable
         if (isRetryable && attempt < maxAttempts) {
