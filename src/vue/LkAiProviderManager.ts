@@ -1,38 +1,52 @@
-import { computed, defineComponent, h, onMounted, ref, type PropType } from 'vue'
+import { computed, defineComponent, h, onMounted, ref, type PropType, type VNode } from 'vue'
 import {
   LkBadge,
   LkButton,
   LkConfirmDialog,
   LkDialog,
+  LkDrawer,
   LkEmpty,
   LkInput,
   LkNotice,
+  LkRowActionsMenu,
   LkSegmented,
   LkSelect,
   LkSwitch,
+  type LkMenuItem,
   type LkSelectOption,
 } from '@linky/ui/vue'
 import {
   AI_PROTOCOL_LABELS,
   AI_PROTOCOL_SHORT_LABELS,
   AI_PROTOCOLS,
-  formatModelChoiceValue,
+  classifyModelFamily,
   inferProtocolForModel,
-  parseModelChoiceValue,
+  isLikelyNonChatModel,
   PROVIDER_PRESET_IDS,
   PROVIDER_PRESETS,
   type AiFeatureDefinition,
   type AiFeatureRoute,
+  type AiFeatureRouteInput,
   type AiModelEntry,
   type AiProtocol,
   type AiProvider,
   type AiProviderClient,
   type AiProviderKey,
   type AiTestKeyResult,
+  type AiUsageSummary,
+  type ModelFamily,
   type ProviderPresetId,
   type ProviderVisibility,
 } from '../core/index.js'
-import { LkAiModelSelect } from './LkAiModelSelect.js'
+import {
+  renderAlertIcon,
+  renderCheckIcon,
+  renderChevronRightIcon,
+  renderPlugIcon,
+  renderProviderIcon,
+  renderTrashIcon,
+} from './icons.js'
+import { LkAiFeatureRouter } from './LkAiFeatureRouter.js'
 
 interface NoticeState {
   tone: 'info' | 'ok' | 'warn' | 'err'
@@ -51,6 +65,7 @@ interface ConfirmState {
   id: string
   title: string
   message: string
+  closeDrawerAfter?: boolean
 }
 
 type FormMode = 'create-provider' | 'create-key' | 'edit-key'
@@ -60,6 +75,10 @@ export interface LkAiProviderManagerProps {
   canManage?: boolean
   features?: readonly AiFeatureDefinition[]
   showVisibility?: boolean
+  showUsage?: boolean
+  routesFirst?: boolean
+  showFallback?: boolean
+  showEnableToggle?: boolean
   teleportTo?: string | false
 }
 
@@ -70,6 +89,15 @@ const PRESET_CHIP_LABELS: Readonly<Record<ProviderPresetId, string>> = {
   gemini: 'Google Gemini',
   custom: '自定义',
 }
+
+const FAMILY_ORDER: readonly ModelFamily[] = [
+  'Claude',
+  'OpenAI',
+  'Gemini',
+  'DeepSeek',
+  'Qwen',
+  '其他',
+]
 
 const protocolOptions: readonly LkSelectOption[] = AI_PROTOCOLS.map((id) => ({
   value: id,
@@ -90,27 +118,18 @@ function errorMessage(err: unknown): string {
   return err instanceof Error && err.message ? err.message : '操作失败，请稍后重试。'
 }
 
-function renderChevronIcon() {
-  return h(
-    'svg',
-    {
-      class: 'lk-ai-advanced__chevron',
-      width: 14,
-      height: 14,
-      viewBox: '0 0 16 16',
-      fill: 'none',
-      'aria-hidden': 'true',
-    },
-    [
-      h('path', {
-        d: 'M6 4l4 4-4 4',
-        stroke: 'currentColor',
-        'stroke-width': 1.5,
-        'stroke-linecap': 'round',
-        'stroke-linejoin': 'round',
-      }),
-    ],
-  )
+function formatHostOnly(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).host || rawUrl
+  } catch {
+    return rawUrl
+  }
+}
+
+function formatTokens(count: number): string {
+  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`
+  if (count >= 1_000) return `${(count / 1_000).toFixed(1)}k`
+  return String(count)
 }
 
 export const LkAiProviderManager = defineComponent({
@@ -120,6 +139,10 @@ export const LkAiProviderManager = defineComponent({
     canManage: { type: Boolean, default: true },
     features: { type: Array as PropType<readonly AiFeatureDefinition[]>, default: () => [] },
     showVisibility: { type: Boolean, default: true },
+    showUsage: { type: Boolean, default: false },
+    routesFirst: { type: Boolean, default: true },
+    showFallback: { type: Boolean, default: true },
+    showEnableToggle: { type: Boolean, default: false },
     teleportTo: { type: [String, Boolean] as PropType<string | false>, default: 'body' },
   },
   emits: {
@@ -128,10 +151,12 @@ export const LkAiProviderManager = defineComponent({
   setup(props, { emit, expose }) {
     const providers = ref<AiProvider[]>([])
     const routes = ref<AiFeatureRoute[]>([])
+    const usageSummary = ref<AiUsageSummary | null>(null)
     const loading = ref(false)
     const saving = ref(false)
     const discovering = ref(false)
     const dialogTesting = ref(false)
+    const testingDrawerModelId = ref<string | null>(null)
     const testingKeySeqs = ref<Record<string, number>>({})
     const routingFeature = ref<string | null>(null)
     const notice = ref<NoticeState | null>(null)
@@ -142,7 +167,6 @@ export const LkAiProviderManager = defineComponent({
     let keyTestSeqCounter = 0
     const keyTestSeqByKey = new Map<string, number>()
 
-    const selectedTestModelByKey = ref<Record<string, string>>({})
     const keyTestResults = ref<Record<string, AiTestKeyResult>>({})
 
     // Edit-provider dialog (lightweight)
@@ -154,8 +178,8 @@ export const LkAiProviderManager = defineComponent({
     const providerVisibility = ref<ProviderVisibility>('team')
     const providerError = ref('')
 
-    // Unified 1-step create-provider / create-key / edit-key dialog
-    const formDialogOpen = ref(false)
+    // Slide-over LkDrawer for create-provider / create-key / edit-key
+    const formDrawerOpen = ref(false)
     const formMode = ref<FormMode>('create-provider')
     const formProviderId = ref('')
     const editingKeyId = ref<string | null>(null)
@@ -170,6 +194,7 @@ export const LkAiProviderManager = defineComponent({
     const discoveredModels = ref<AiModelEntry[]>([])
     const pickerOpen = ref(false)
     const pickerSearch = ref('')
+    const hideNonChatModels = ref(true)
     const dialogTestResult = ref<AiTestKeyResult | null>(null)
     const formError = ref('')
 
@@ -182,18 +207,30 @@ export const LkAiProviderManager = defineComponent({
     )
     const canEditProvider = (provider: AiProvider) => props.canManage && provider.editable !== false
 
-    const routeMap = computed(() => {
-      const map = new Map<string, AiFeatureRoute>()
-      for (const route of routes.value) map.set(route.feature, route)
-      return map
-    })
+    const nonChatCount = computed(
+      () => discoveredModels.value.filter((m) => isLikelyNonChatModel(m.id)).length,
+    )
 
     const filteredDiscoveredModels = computed(() => {
       const q = pickerSearch.value.trim().toLowerCase()
-      if (!q) return discoveredModels.value
-      return discoveredModels.value.filter(
-        (m) => m.id.toLowerCase().includes(q) || (m.label?.toLowerCase().includes(q) ?? false),
-      )
+      return discoveredModels.value.filter((m) => {
+        if (hideNonChatModels.value && isLikelyNonChatModel(m.id)) return false
+        if (!q) return true
+        return m.id.toLowerCase().includes(q) || (m.label?.toLowerCase().includes(q) ?? false)
+      })
+    })
+
+    const groupedDiscoveredModels = computed(() => {
+      const buckets = new Map<ModelFamily, AiModelEntry[]>()
+      for (const family of FAMILY_ORDER) buckets.set(family, [])
+      for (const model of filteredDiscoveredModels.value) {
+        const family = classifyModelFamily(model.id)
+        buckets.get(family)!.push(model)
+      }
+      return FAMILY_ORDER.map((family) => ({
+        family,
+        models: buckets.get(family) ?? [],
+      })).filter((g) => g.models.length > 0)
     })
 
     const selectedModelIdSet = computed(() => new Set(keyModels.value.map((m) => m.id)))
@@ -207,12 +244,6 @@ export const LkAiProviderManager = defineComponent({
       return count
     })
 
-    const getActiveTestModelId = (key: AiProviderKey): string | undefined => {
-      const selected = selectedTestModelByKey.value[key.id]
-      if (selected && key.models.some((m) => m.id === selected)) return selected
-      return key.default_model_id ?? key.models[0]?.id
-    }
-
     const getEffectiveBaseUrl = (): string => {
       if (formMode.value === 'create-provider') return providerBaseUrl.value.trim()
       const override = keyBaseUrlOverride.value.trim()
@@ -225,27 +256,25 @@ export const LkAiProviderManager = defineComponent({
       formSessionSeq += 1
       discovering.value = false
       dialogTesting.value = false
+      testingDrawerModelId.value = null
     }
 
-    const closeFormDialog = () => {
+    const closeFormDrawer = () => {
       invalidateFormSession()
-      formDialogOpen.value = false
+      formDrawerOpen.value = false
     }
 
-    const invalidateKeyTests = (keyIds: readonly string[], clearSelection: boolean) => {
+    const invalidateKeyTests = (keyIds: readonly string[]) => {
       if (keyIds.length === 0) return
       const nextResults = { ...keyTestResults.value }
       const nextTesting = { ...testingKeySeqs.value }
-      const nextSelected = clearSelection ? { ...selectedTestModelByKey.value } : null
       for (const id of keyIds) {
         keyTestSeqByKey.set(id, ++keyTestSeqCounter)
         delete nextResults[id]
         delete nextTesting[id]
-        if (nextSelected) delete nextSelected[id]
       }
       keyTestResults.value = nextResults
       testingKeySeqs.value = nextTesting
-      if (nextSelected) selectedTestModelByKey.value = nextSelected
     }
 
     const resetFormTransientState = () => {
@@ -254,6 +283,7 @@ export const LkAiProviderManager = defineComponent({
       discoveredModels.value = []
       pickerOpen.value = false
       pickerSearch.value = ''
+      hideNonChatModels.value = true
       dialogTestResult.value = null
       formError.value = ''
     }
@@ -261,24 +291,27 @@ export const LkAiProviderManager = defineComponent({
     const refresh = async () => {
       loading.value = true
       try {
-        const [nextProviders, nextRoutes] = await Promise.all([
+        const shouldFetchUsage =
+          props.showUsage && typeof props.client.getUsageSummary === 'function'
+        const [nextProviders, nextRoutes, nextUsage] = await Promise.all([
           props.client.listProviders(),
           hasFeatures.value ? props.client.listRoutes() : Promise.resolve<AiFeatureRoute[]>([]),
+          shouldFetchUsage
+            ? props.client.getUsageSummary!(7).catch(() => null)
+            : Promise.resolve<AiUsageSummary | null>(null),
         ])
         providers.value = nextProviders
         routes.value = nextRoutes
+        if (shouldFetchUsage) usageSummary.value = nextUsage
         const liveKeyIds = new Set(nextProviders.flatMap((p) => p.keys.map((k) => k.id)))
         const staleIds = new Set<string>()
         for (const id of Object.keys(keyTestResults.value)) {
           if (!liveKeyIds.has(id)) staleIds.add(id)
         }
-        for (const id of Object.keys(selectedTestModelByKey.value)) {
-          if (!liveKeyIds.has(id)) staleIds.add(id)
-        }
         for (const id of Object.keys(testingKeySeqs.value)) {
           if (!liveKeyIds.has(id)) staleIds.add(id)
         }
-        if (staleIds.size > 0) invalidateKeyTests([...staleIds], true)
+        if (staleIds.size > 0) invalidateKeyTests([...staleIds])
         emit('updated', nextProviders)
       } catch (err) {
         notice.value = { tone: 'err', message: errorMessage(err) }
@@ -304,6 +337,7 @@ export const LkAiProviderManager = defineComponent({
         discoveredModels.value = []
         pickerOpen.value = false
         pickerSearch.value = ''
+        hideNonChatModels.value = true
         dialogTestResult.value = null
         formError.value = ''
       } else {
@@ -331,7 +365,7 @@ export const LkAiProviderManager = defineComponent({
       keyModels.value = []
       keyDefaultModelId.value = null
       resetFormTransientState()
-      formDialogOpen.value = true
+      formDrawerOpen.value = true
     }
 
     const openEditProvider = (provider: AiProvider) => {
@@ -389,7 +423,7 @@ export const LkAiProviderManager = defineComponent({
       keyModels.value = []
       keyDefaultModelId.value = null
       resetFormTransientState()
-      formDialogOpen.value = true
+      formDrawerOpen.value = true
     }
 
     const openEditKey = (key: AiProviderKey) => {
@@ -408,7 +442,7 @@ export const LkAiProviderManager = defineComponent({
       }))
       keyDefaultModelId.value = key.default_model_id ?? key.models[0]?.id ?? null
       resetFormTransientState()
-      formDialogOpen.value = true
+      formDrawerOpen.value = true
     }
 
     const addQuickModel = () => {
@@ -494,12 +528,13 @@ export const LkAiProviderManager = defineComponent({
                 protocol: keyProtocol.value,
               },
         )
-        if (session !== formSessionSeq || reqSeq !== discoverSeq || !formDialogOpen.value) return
+        if (session !== formSessionSeq || reqSeq !== discoverSeq || !formDrawerOpen.value) return
         discoveredModels.value = res.models
         pickerOpen.value = true
         pickerSearch.value = ''
+        hideNonChatModels.value = true
       } catch (err) {
-        if (session !== formSessionSeq || reqSeq !== discoverSeq || !formDialogOpen.value) return
+        if (session !== formSessionSeq || reqSeq !== discoverSeq || !formDrawerOpen.value) return
         formError.value = errorMessage(err)
       } finally {
         if (session === formSessionSeq && reqSeq === discoverSeq) {
@@ -508,9 +543,11 @@ export const LkAiProviderManager = defineComponent({
       }
     }
 
-    const handleDialogTestConnection = async () => {
+    const handleDrawerTestConnection = async (targetModelOverride?: ModelDraft) => {
       const targetDraft =
-        keyModels.value.find((m) => m.id === keyDefaultModelId.value) ?? keyModels.value[0]
+        targetModelOverride ??
+        keyModels.value.find((m) => m.id === keyDefaultModelId.value) ??
+        keyModels.value[0]
       if (!targetDraft) {
         formError.value = '请先添加至少一个模型后再测试连接。'
         return
@@ -535,6 +572,7 @@ export const LkAiProviderManager = defineComponent({
       const session = formSessionSeq
       const reqSeq = ++dialogTestSeq
       dialogTesting.value = true
+      testingDrawerModelId.value = targetModelOverride ? targetModelOverride.id : null
       formError.value = ''
       try {
         const result = await props.client.testConnection(
@@ -553,10 +591,10 @@ export const LkAiProviderManager = defineComponent({
                 model: targetDraft.id,
               },
         )
-        if (session !== formSessionSeq || reqSeq !== dialogTestSeq || !formDialogOpen.value) return
+        if (session !== formSessionSeq || reqSeq !== dialogTestSeq || !formDrawerOpen.value) return
         dialogTestResult.value = result
       } catch (err) {
-        if (session !== formSessionSeq || reqSeq !== dialogTestSeq || !formDialogOpen.value) return
+        if (session !== formSessionSeq || reqSeq !== dialogTestSeq || !formDrawerOpen.value) return
         dialogTestResult.value = {
           ok: false,
           model: targetDraft.id,
@@ -567,11 +605,12 @@ export const LkAiProviderManager = defineComponent({
       } finally {
         if (session === formSessionSeq && reqSeq === dialogTestSeq) {
           dialogTesting.value = false
+          testingDrawerModelId.value = null
         }
       }
     }
 
-    const saveFormDialog = async () => {
+    const saveFormDrawer = async () => {
       const isCreateProvider = formMode.value === 'create-provider'
       const isEditKey = formMode.value === 'edit-key'
 
@@ -650,7 +689,7 @@ export const LkAiProviderManager = defineComponent({
             default_model_id: defaultModelId,
           }
           await props.client.updateKey(editingKeyId.value, payload)
-          invalidateKeyTests([editingKeyId.value], false)
+          invalidateKeyTests([editingKeyId.value])
           notice.value = { tone: 'ok', message: '密钥已更新。' }
         } else {
           await props.client.createKey(formProviderId.value, {
@@ -664,7 +703,7 @@ export const LkAiProviderManager = defineComponent({
           })
           notice.value = { tone: 'ok', message: '密钥已添加。' }
         }
-        closeFormDialog()
+        closeFormDrawer()
         await refresh()
       } catch (err) {
         formError.value = errorMessage(err)
@@ -682,12 +721,27 @@ export const LkAiProviderManager = defineComponent({
       }
     }
 
-    const requestDeleteKey = (key: AiProviderKey) => {
+    const requestDeleteKey = (key: AiProviderKey, closeDrawerAfter = false) => {
       confirmState.value = {
         kind: 'key',
         id: key.id,
         title: '删除密钥',
         message: `确定删除密钥“${key.label}”吗？`,
+        closeDrawerAfter,
+      }
+    }
+
+    const requestDeleteEditingKey = () => {
+      if (!editingKeyId.value) return
+      const key = providers.value
+        .flatMap((p) => p.keys)
+        .find((k) => k.id === editingKeyId.value)
+      confirmState.value = {
+        kind: 'key',
+        id: editingKeyId.value,
+        title: '删除密钥',
+        message: `确定删除密钥“${key?.label ?? '当前密钥'}”吗？`,
+        closeDrawerAfter: true,
       }
     }
 
@@ -700,14 +754,16 @@ export const LkAiProviderManager = defineComponent({
           const childKeyIds =
             providers.value.find((p) => p.id === target.id)?.keys.map((k) => k.id) ?? []
           await props.client.deleteProvider(target.id)
-          invalidateKeyTests(childKeyIds, true)
+          invalidateKeyTests(childKeyIds)
           notice.value = { tone: 'ok', message: '供应商已删除。' }
         } else {
           await props.client.deleteKey(target.id)
-          invalidateKeyTests([target.id], true)
+          invalidateKeyTests([target.id])
           notice.value = { tone: 'ok', message: '密钥已删除。' }
         }
+        const shouldCloseDrawer = target.closeDrawerAfter
         confirmState.value = null
+        if (shouldCloseDrawer) closeFormDrawer()
         await refresh()
       } catch (err) {
         notice.value = { tone: 'err', message: errorMessage(err) }
@@ -717,7 +773,7 @@ export const LkAiProviderManager = defineComponent({
     }
 
     const handleTestKey = async (key: AiProviderKey) => {
-      const targetModelId = getActiveTestModelId(key)
+      const targetModelId = key.default_model_id ?? key.models[0]?.id
       const reqSeq = ++keyTestSeqCounter
       keyTestSeqByKey.set(key.id, reqSeq)
       testingKeySeqs.value = { ...testingKeySeqs.value, [key.id]: reqSeq }
@@ -749,14 +805,10 @@ export const LkAiProviderManager = defineComponent({
       }
     }
 
-    const handleRouteChange = async (feature: string, raw: string | null) => {
-      routingFeature.value = feature
+    const handleRouteChange = async (payload: { feature: string; route: AiFeatureRouteInput }) => {
+      routingFeature.value = payload.feature
       try {
-        const parsed = raw ? parseModelChoiceValue(raw) : null
-        await props.client.setRoute(feature, {
-          key_id: parsed?.keyId ?? null,
-          model_id: parsed?.modelId ?? null,
-        })
+        await props.client.setRoute(payload.feature, payload.route)
         notice.value = { tone: 'ok', message: '场景路由已保存。' }
         await refresh()
       } catch (err) {
@@ -764,6 +816,43 @@ export const LkAiProviderManager = defineComponent({
       } finally {
         routingFeature.value = null
       }
+    }
+
+    const getHealthBadge = (key: AiProviderKey): { tone: 'ok' | 'err'; text: string } | null => {
+      const fresh = keyTestResults.value[key.id]
+      if (fresh) {
+        return fresh.ok
+          ? { tone: 'ok', text: `已连通 · ${fresh.latencyMs}ms` }
+          : { tone: 'err', text: '连接异常' }
+      }
+      if (key.last_test_ok === true) {
+        return {
+          tone: 'ok',
+          text:
+            key.last_test_latency_ms !== null && key.last_test_latency_ms !== undefined
+              ? `已连通 · ${key.last_test_latency_ms}ms`
+              : '已连通',
+        }
+      }
+      if (key.last_test_ok === false) {
+        return { tone: 'err', text: '连接异常' }
+      }
+      return null
+    }
+
+    const getInlineResult = (key: AiProviderKey): AiTestKeyResult | null => {
+      const fresh = keyTestResults.value[key.id]
+      if (fresh) return fresh
+      if (key.last_test_ok === false && key.last_test_message) {
+        return {
+          ok: false,
+          model: key.last_test_model ?? '',
+          protocol: key.default_protocol,
+          latencyMs: key.last_test_latency_ms ?? 0,
+          message: key.last_test_message,
+        }
+      }
+      return null
     }
 
     const renderPresetBar = (mode: 'create-provider' | 'edit-provider') =>
@@ -782,7 +871,7 @@ export const LkAiProviderManager = defineComponent({
               'aria-pressed': active ? 'true' : 'false',
               onClick: () => selectPreset(id, mode),
             },
-            PRESET_CHIP_LABELS[id],
+            [renderProviderIcon(id, 15), h('span', PRESET_CHIP_LABELS[id])],
           )
         }),
       )
@@ -792,28 +881,88 @@ export const LkAiProviderManager = defineComponent({
       const summary = result.model
         ? `${result.model} (${protocolLabel}) · ${result.latencyMs}ms · ${result.message}`
         : `${result.latencyMs}ms · ${result.message}`
+      return h('div', dataAttr, [
+        h(
+          LkNotice,
+          {
+            tone: result.ok ? 'ok' : 'err',
+            title: result.ok ? '连接成功' : '连接失败',
+          },
+          () => summary,
+        ),
+      ])
+    }
+
+    const renderModelTags = (key: AiProviderKey) => {
+      if (key.models.length === 0) return null
+      const defaultModelId = key.default_model_id ?? key.models[0]?.id ?? null
       return h(
         'div',
-        dataAttr,
-        [
-          h(
-            LkNotice,
+        { class: 'lk-ai-key__models', 'aria-label': `${key.label} 模型列表` },
+        key.models.map((model) => {
+          const isDefaultModel = model.id === defaultModelId
+          const protoOverride =
+            model.protocol && model.protocol !== key.default_protocol
+              ? AI_PROTOCOL_SHORT_LABELS[model.protocol]
+              : null
+          const hasLabel = Boolean(model.label && model.label.trim())
+          return h(
+            'span',
             {
-              tone: result.ok ? 'ok' : 'err',
-              title: result.ok ? '连接成功' : '连接失败',
+              key: model.id,
+              class: 'lk-ai-model-tag',
+              'data-model-tag': model.id,
             },
-            () => summary,
-          ),
-        ],
+            [
+              h('span', { class: hasLabel ? undefined : 'lk-ai-mono' }, model.label?.trim() || model.id),
+              protoOverride
+                ? h('span', { class: 'lk-ai-model-tag__proto' }, protoOverride)
+                : null,
+              isDefaultModel
+                ? h('span', { class: 'lk-ai-model-tag__default' }, '默认')
+                : null,
+            ],
+          )
+        }),
       )
+    }
+
+    const renderUsageStrip = () => {
+      if (!props.showUsage || !usageSummary.value) return null
+      const s = usageSummary.value
+      const ratePct = Math.round(s.successRate * 1000) / 10
+      const totalTokens = s.inputTokens + s.outputTokens
+      return h('div', { class: 'lk-ai-usage-strip', 'data-section': 'usage' }, [
+        h('span', { class: 'lk-ai-usage-strip__item' }, [
+          h('span', { class: 'lk-ai-usage-strip__label' }, `近 ${s.days} 天调用`),
+          h('strong', { class: 'lk-ai-usage-strip__value' }, String(s.totalRequests)),
+        ]),
+        h('span', { class: 'lk-ai-usage-strip__sep', 'aria-hidden': 'true' }),
+        h('span', { class: 'lk-ai-usage-strip__item' }, [
+          h('span', { class: 'lk-ai-usage-strip__label' }, '成功率'),
+          h('strong', { class: 'lk-ai-usage-strip__value' }, `${ratePct}%`),
+        ]),
+        h('span', { class: 'lk-ai-usage-strip__sep', 'aria-hidden': 'true' }),
+        h('span', { class: 'lk-ai-usage-strip__item' }, [
+          h('span', { class: 'lk-ai-usage-strip__label' }, '平均延迟'),
+          h('strong', { class: 'lk-ai-usage-strip__value' }, `${s.avgLatencyMs}ms`),
+        ]),
+        h('span', { class: 'lk-ai-usage-strip__sep', 'aria-hidden': 'true' }),
+        h('span', { class: 'lk-ai-usage-strip__item' }, [
+          h('span', { class: 'lk-ai-usage-strip__label' }, 'Tokens'),
+          h('strong', { class: 'lk-ai-usage-strip__value' }, formatTokens(totalTokens)),
+        ]),
+      ])
     }
 
     const renderKeyRow = (provider: AiProvider, key: AiProviderKey) => {
       const editable = canEditProvider(provider)
       const isTesting = testingKeySeqs.value[key.id] !== undefined
-      const activeTestModel = getActiveTestModelId(key)
-      const defaultModelId = key.default_model_id ?? key.models[0]?.id ?? null
-      const testResult = keyTestResults.value[key.id]
+      const health = getHealthBadge(key)
+      const inlineResult = getInlineResult(key)
+      const keyMenuItems: LkMenuItem[] = [
+        { key: 'delete-key', label: '删除密钥', danger: true },
+      ]
 
       return h('div', { key: key.id, class: 'lk-ai-key', 'data-key-id': key.id }, [
         h('div', { class: 'lk-ai-key__main' }, [
@@ -821,51 +970,19 @@ export const LkAiProviderManager = defineComponent({
             h('div', { class: 'lk-ai-key__title-row' }, [
               h('span', { class: 'lk-ai-key__label' }, key.label),
               key.is_default ? h(LkBadge, { tone: 'brand' }, () => '默认') : null,
-              h(LkBadge, { tone: 'neutral' }, () => AI_PROTOCOL_SHORT_LABELS[key.default_protocol]),
               h('span', { class: 'lk-ai-key__hint' }, key.api_key_hint),
               key.base_url_override
-                ? h('span', { class: 'lk-ai-key__override lk-ai-mono' }, key.base_url_override)
+                ? h('span', { class: 'lk-ai-key__override lk-ai-mono' }, formatHostOnly(key.base_url_override))
+                : null,
+              health
+                ? h(LkBadge, { tone: health.tone, 'data-health-badge': key.id }, () => [
+                    health.tone === 'ok' ? renderCheckIcon(12) : renderAlertIcon(12),
+                    ' ',
+                    health.text,
+                  ])
                 : null,
             ]),
-            key.models.length > 0
-              ? h(
-                  'div',
-                  { class: 'lk-ai-key__models', role: 'group', 'aria-label': `${key.label} 模型列表` },
-                  key.models.map((model) => {
-                    const isSelected = activeTestModel === model.id
-                    const isDefaultModel = model.id === defaultModelId
-                    const protoOverride =
-                      model.protocol && model.protocol !== key.default_protocol
-                        ? AI_PROTOCOL_SHORT_LABELS[model.protocol]
-                        : null
-                    return h(
-                      'button',
-                      {
-                        key: model.id,
-                        type: 'button',
-                        class: ['lk-ai-model-chip', isSelected && 'lk-ai-model-chip--selected'],
-                        'data-model-chip': model.id,
-                        'aria-pressed': isSelected ? 'true' : 'false',
-                        onClick: () => {
-                          selectedTestModelByKey.value = {
-                            ...selectedTestModelByKey.value,
-                            [key.id]: model.id,
-                          }
-                        },
-                      },
-                      [
-                        h('span', { class: 'lk-ai-mono' }, model.id),
-                        protoOverride
-                          ? h('span', { class: 'lk-ai-model-chip__proto' }, protoOverride)
-                          : null,
-                        isDefaultModel
-                          ? h('span', { class: 'lk-ai-model-chip__default' }, '默认')
-                          : null,
-                      ],
-                    )
-                  }),
-                )
-              : null,
+            renderModelTags(key),
           ]),
           props.canManage
             ? h('div', { class: 'lk-ai-key__actions' }, [
@@ -893,22 +1010,21 @@ export const LkAiProviderManager = defineComponent({
                     )
                   : null,
                 editable
-                  ? h(
-                      LkButton,
-                      {
-                        size: 'sm',
-                        variant: 'danger-ghost',
-                        'data-action': 'delete-key',
-                        onClick: () => requestDeleteKey(key),
+                  ? h(LkRowActionsMenu, {
+                      items: keyMenuItems,
+                      label: `${key.label} 更多操作`,
+                      teleportTo: props.teleportTo,
+                      'data-action': 'key-menu',
+                      onSelect: (actionKey: string) => {
+                        if (actionKey === 'delete-key') requestDeleteKey(key)
                       },
-                      () => '删除',
-                    )
+                    })
                   : null,
               ])
             : null,
         ]),
-        testResult
-          ? renderTestNotice(testResult, {
+        inlineResult
+          ? renderTestNotice(inlineResult, {
               class: 'lk-ai-key__test-result',
               'data-test-result': key.id,
             })
@@ -916,109 +1032,181 @@ export const LkAiProviderManager = defineComponent({
       ])
     }
 
-    const renderProviderCard = (provider: AiProvider) => {
+    const renderFlatSingleKeyCard = (provider: AiProvider, key: AiProviderKey) => {
       const editable = canEditProvider(provider)
-      return h('section', { key: provider.id, class: 'lk-ai-card', 'data-provider-id': provider.id }, [
-        h('header', { class: 'lk-ai-card__header' }, [
-          h('div', { class: 'lk-ai-card__heading' }, [
-            h('div', { class: 'lk-ai-card__title-row' }, [
+      const isTesting = testingKeySeqs.value[key.id] !== undefined
+      const health = getHealthBadge(key)
+      const inlineResult = getInlineResult(key)
+      const host = formatHostOnly(key.base_url_override || provider.base_url)
+      const menuItems: LkMenuItem[] = [
+        { key: 'add-key', label: '添加新密钥' },
+        { key: 'edit-provider', label: '编辑供应商' },
+        { key: 'delete-provider', label: '删除供应商', danger: true, dividerBefore: true },
+      ]
+
+      return h(
+        'section',
+        {
+          key: provider.id,
+          class: 'lk-ai-card lk-ai-card--flat',
+          'data-provider-id': provider.id,
+          'data-key-id': key.id,
+          'data-layout': 'flat',
+        },
+        [
+          h('div', { class: 'lk-ai-card__flat-top' }, [
+            h('div', { class: 'lk-ai-card__identity' }, [
+              h('span', { class: 'lk-ai-provider-icon', 'aria-hidden': 'true' }, [
+                renderProviderIcon(provider.preset, 16),
+              ]),
               h('h3', { class: 'lk-ai-card__title' }, provider.name),
-              h(LkBadge, { tone: 'outline' }, () => PRESET_CHIP_LABELS[provider.preset] ?? provider.preset),
-              props.showVisibility
-                ? h(
-                    LkBadge,
-                    { tone: 'neutral' },
-                    () => (provider.visibility === 'team' ? '团队共享' : '仅自己'),
-                  )
+              h('span', { class: 'lk-ai-card__host lk-ai-mono' }, host),
+              h('span', { class: 'lk-ai-key__hint' }, key.api_key_hint),
+              key.is_default ? h(LkBadge, { tone: 'brand' }, () => '默认') : null,
+              props.showVisibility && provider.visibility === 'private'
+                ? h(LkBadge, { tone: 'neutral' }, () => '仅自己')
+                : null,
+              health
+                ? h(LkBadge, { tone: health.tone, 'data-health-badge': key.id }, () => [
+                    health.tone === 'ok' ? renderCheckIcon(12) : renderAlertIcon(12),
+                    ' ',
+                    health.text,
+                  ])
                 : null,
             ]),
-            h('p', { class: 'lk-ai-card__url lk-ai-mono' }, provider.base_url),
+            props.canManage
+              ? h('div', { class: 'lk-ai-card__actions' }, [
+                  h(
+                    LkButton,
+                    {
+                      size: 'sm',
+                      variant: 'secondary',
+                      loading: isTesting,
+                      'data-action': 'test-key',
+                      onClick: () => void handleTestKey(key),
+                    },
+                    () => '测试连接',
+                  ),
+                  editable
+                    ? h(
+                        LkButton,
+                        {
+                          size: 'sm',
+                          variant: 'ghost',
+                          'data-action': 'edit-key',
+                          onClick: () => openEditKey(key),
+                        },
+                        () => '编辑',
+                      )
+                    : null,
+                  editable
+                    ? h(LkRowActionsMenu, {
+                        items: menuItems,
+                        label: `${provider.name} 更多操作`,
+                        teleportTo: props.teleportTo,
+                        'data-action': 'provider-menu',
+                        onSelect: (actionKey: string) => {
+                          if (actionKey === 'add-key') openCreateKey(provider)
+                          else if (actionKey === 'edit-provider') openEditProvider(provider)
+                          else if (actionKey === 'delete-provider') requestDeleteProvider(provider)
+                        },
+                      })
+                    : null,
+                ])
+              : null,
           ]),
-          editable
-            ? h('div', { class: 'lk-ai-card__actions' }, [
-                h(
-                  LkButton,
-                  {
-                    size: 'sm',
-                    variant: 'secondary',
-                    'data-action': 'add-key',
-                    onClick: () => openCreateKey(provider),
-                  },
-                  () => '添加密钥',
-                ),
-                h(
-                  LkButton,
-                  {
-                    size: 'sm',
-                    variant: 'ghost',
-                    'data-action': 'edit-provider',
-                    onClick: () => openEditProvider(provider),
-                  },
-                  () => '编辑',
-                ),
-                h(
-                  LkButton,
-                  {
-                    size: 'sm',
-                    variant: 'danger-ghost',
-                    'data-action': 'delete-provider',
-                    onClick: () => requestDeleteProvider(provider),
-                  },
-                  () => '删除',
-                ),
+          key.models.length > 0
+            ? h('div', { class: 'lk-ai-card__flat-models' }, [renderModelTags(key)])
+            : null,
+          inlineResult
+            ? h('div', { class: 'lk-ai-card__flat-result' }, [
+                renderTestNotice(inlineResult, {
+                  class: 'lk-ai-key__test-result',
+                  'data-test-result': key.id,
+                }),
               ])
             : null,
-        ]),
-        provider.keys.length > 0
-          ? h('div', { class: 'lk-ai-card__keys' }, provider.keys.map((key) => renderKeyRow(provider, key)))
-          : h('div', { class: 'lk-ai-card__empty' }, '尚未配置密钥'),
-      ])
+        ],
+      )
+    }
+
+    const renderProviderCard = (provider: AiProvider) => {
+      if (provider.keys.length === 1) {
+        return renderFlatSingleKeyCard(provider, provider.keys[0]!)
+      }
+
+      const editable = canEditProvider(provider)
+      const menuItems: LkMenuItem[] = [
+        { key: 'edit-provider', label: '编辑供应商' },
+        { key: 'delete-provider', label: '删除供应商', danger: true, dividerBefore: true },
+      ]
+
+      return h(
+        'section',
+        {
+          key: provider.id,
+          class: 'lk-ai-card',
+          'data-provider-id': provider.id,
+          'data-layout': 'stacked',
+        },
+        [
+          h('header', { class: 'lk-ai-card__header' }, [
+            h('div', { class: 'lk-ai-card__identity' }, [
+              h('span', { class: 'lk-ai-provider-icon', 'aria-hidden': 'true' }, [
+                renderProviderIcon(provider.preset, 16),
+              ]),
+              h('h3', { class: 'lk-ai-card__title' }, provider.name),
+              h('span', { class: 'lk-ai-card__host lk-ai-mono' }, formatHostOnly(provider.base_url)),
+              props.showVisibility && provider.visibility === 'private'
+                ? h(LkBadge, { tone: 'neutral' }, () => '仅自己')
+                : null,
+            ]),
+            editable
+              ? h('div', { class: 'lk-ai-card__actions' }, [
+                  h(
+                    LkButton,
+                    {
+                      size: 'sm',
+                      variant: 'secondary',
+                      'data-action': 'add-key',
+                      onClick: () => openCreateKey(provider),
+                    },
+                    () => '添加密钥',
+                  ),
+                  h(LkRowActionsMenu, {
+                    items: menuItems,
+                    label: `${provider.name} 更多操作`,
+                    teleportTo: props.teleportTo,
+                    'data-action': 'provider-menu',
+                    onSelect: (actionKey: string) => {
+                      if (actionKey === 'edit-provider') openEditProvider(provider)
+                      else if (actionKey === 'delete-provider') requestDeleteProvider(provider)
+                    },
+                  }),
+                ])
+              : null,
+          ]),
+          provider.keys.length > 0
+            ? h('div', { class: 'lk-ai-card__keys' }, provider.keys.map((key) => renderKeyRow(provider, key)))
+            : h('div', { class: 'lk-ai-card__empty' }, '尚未配置密钥'),
+        ],
+      )
     }
 
     const renderRoutesSection = () => {
       if (!hasFeatures.value || !hasAnyModels.value) return null
-      return h('section', { class: 'lk-ai-card lk-ai-routes', 'data-section': 'routes' }, [
-        h('header', { class: 'lk-ai-card__header' }, [
-          h('div', { class: 'lk-ai-card__heading' }, [
-            h('h3', { class: 'lk-ai-card__title' }, '场景模型路由'),
-            h('p', { class: 'lk-ai-card__desc' }, '为不同业务场景指定默认调用的模型与密钥。'),
-          ]),
-        ]),
-        h(
-          'div',
-          { class: 'lk-ai-routes__list' },
-          (props.features ?? []).map((feat) => {
-            const route = routeMap.value.get(feat.feature)
-            let value: string | null = null
-            if (route?.key_id) {
-              const boundKey = providers.value
-                .flatMap((p) => p.keys)
-                .find((k) => k.id === route.key_id)
-              const effectiveModelId =
-                route.model_id ?? boundKey?.default_model_id ?? boundKey?.models[0]?.id ?? null
-              if (effectiveModelId) {
-                value = formatModelChoiceValue(route.key_id, effectiveModelId)
-              }
-            }
-            return h('div', { key: feat.feature, class: 'lk-ai-routes__row', 'data-feature': feat.feature }, [
-              h('div', { class: 'lk-ai-routes__meta' }, [
-                h('div', { class: 'lk-ai-routes__label' }, feat.label),
-                feat.description ? h('div', { class: 'lk-ai-routes__desc' }, feat.description) : null,
-              ]),
-              h('div', { class: 'lk-ai-routes__control' }, [
-                h(LkAiModelSelect, {
-                  modelValue: value,
-                  providers: providers.value,
-                  allowDefault: true,
-                  disabled: !props.canManage || routingFeature.value === feat.feature,
-                  teleportTo: props.teleportTo,
-                  onChange: (nextVal: string | null) => void handleRouteChange(feat.feature, nextVal),
-                }),
-              ]),
-            ])
-          }),
-        ),
-      ])
+      return h(LkAiFeatureRouter, {
+        providers: providers.value,
+        routes: routes.value,
+        features: props.features ?? [],
+        canManage: props.canManage,
+        showFallback: props.showFallback,
+        showEnableToggle: props.showEnableToggle,
+        busyFeature: routingFeature.value,
+        teleportTo: props.teleportTo,
+        onChange: (payload: { feature: string; route: AiFeatureRouteInput }) =>
+          void handleRouteChange(payload),
+      })
     }
 
     const renderEditProviderDialog = () =>
@@ -1027,7 +1215,7 @@ export const LkAiProviderManager = defineComponent({
         {
           open: editProviderDialogOpen.value,
           title: '编辑供应商',
-          width: '480px',
+          width: '460px',
           busy: saving.value,
           teleportTo: props.teleportTo,
           'onUpdate:open': (open: boolean) => { editProviderDialogOpen.value = open },
@@ -1088,23 +1276,125 @@ export const LkAiProviderManager = defineComponent({
         },
       )
 
-    const renderFormDialog = () => {
+    const renderPickerPanel = () => {
+      if (!pickerOpen.value) return null
+      const groups = groupedDiscoveredModels.value
+      return h('div', { class: 'lk-ai-picker', 'data-panel': 'model-picker' }, [
+        h('div', { class: 'lk-ai-picker__header' }, [
+          h('div', { class: 'lk-ai-picker__search' }, [
+            h(LkInput, {
+              modelValue: pickerSearch.value,
+              placeholder: '搜索模型 ID...',
+              'data-field': 'model-search',
+              'onUpdate:modelValue': (v: string) => { pickerSearch.value = v },
+            }),
+          ]),
+          nonChatCount.value > 0
+            ? h(
+                LkButton,
+                {
+                  size: 'sm',
+                  variant: 'ghost',
+                  'data-action': 'toggle-non-chat',
+                  onClick: () => {
+                    hideNonChatModels.value = !hideNonChatModels.value
+                  },
+                },
+                () =>
+                  hideNonChatModels.value
+                    ? `显示全部 (${discoveredModels.value.length})`
+                    : '仅看对话模型',
+              )
+            : null,
+          h(
+            'span',
+            { class: 'lk-ai-picker__count' },
+            `已选 ${selectedDiscoveredCount.value} / ${discoveredModels.value.length}`,
+          ),
+          h(
+            LkButton,
+            {
+              size: 'sm',
+              variant: 'ghost',
+              'data-action': 'close-picker',
+              onClick: () => { pickerOpen.value = false },
+            },
+            () => '收起',
+          ),
+        ]),
+        groups.length > 0
+          ? h(
+              'div',
+              { class: 'lk-ai-picker__list' },
+              groups.map((group) =>
+                h('div', { key: group.family, class: 'lk-ai-picker__group', 'data-picker-family': group.family }, [
+                  h('div', { class: 'lk-ai-picker__group-header' }, [
+                    h('span', group.family),
+                    h('span', { class: 'lk-ai-picker__group-count' }, String(group.models.length)),
+                  ]),
+                  ...group.models.map((model) => {
+                    const selected = selectedModelIdSet.value.has(model.id)
+                    const inferredProto =
+                      model.protocol ?? inferProtocolForModel(model.id, keyProtocol.value)
+                    return h(
+                      'button',
+                      {
+                        key: model.id,
+                        type: 'button',
+                        class: ['lk-ai-picker__item', selected && 'lk-ai-picker__item--selected'],
+                        'data-picker-model': model.id,
+                        'aria-pressed': selected ? 'true' : 'false',
+                        onClick: () => toggleDiscoveredModel(model),
+                      },
+                      [
+                        h('span', { class: 'lk-ai-picker__item-main' }, [
+                          h('span', { class: 'lk-ai-mono' }, model.id),
+                          model.label && model.label !== model.id
+                            ? h('span', { class: 'lk-ai-picker__item-label' }, model.label)
+                            : null,
+                        ]),
+                        h('span', { class: 'lk-ai-picker__item-meta' }, [
+                          h(
+                            'span',
+                            { class: 'lk-ai-picker__item-proto' },
+                            AI_PROTOCOL_SHORT_LABELS[inferredProto],
+                          ),
+                          selected ? renderCheckIcon(14) : null,
+                        ]),
+                      ],
+                    )
+                  }),
+                ]),
+              ),
+            )
+          : h(
+              'div',
+              { class: 'lk-ai-picker__empty' },
+              discoveredModels.value.length === 0
+                ? '未发现可用模型，请手动输入模型 ID 添加。'
+                : '无匹配模型。',
+            ),
+      ])
+    }
+
+    const renderFormDrawer = () => {
       const isCreateProvider = formMode.value === 'create-provider'
       const isEditKey = formMode.value === 'edit-key'
       const title = isCreateProvider ? '新增供应商' : isEditKey ? '编辑密钥' : '添加密钥'
       const defaultModelId = keyDefaultModelId.value ?? keyModels.value[0]?.id ?? null
 
       return h(
-        LkDialog,
+        LkDrawer,
         {
-          open: formDialogOpen.value,
+          open: formDrawerOpen.value,
           title,
-          width: '600px',
+          size: 'detail',
+          mobileFullScreen: true,
           busy: saving.value,
           teleportTo: props.teleportTo,
           'onUpdate:open': (open: boolean) => {
-            if (!open) closeFormDialog()
-            else formDialogOpen.value = true
+            if (!open) closeFormDrawer()
+            else formDrawerOpen.value = true
           },
         },
         {
@@ -1140,6 +1430,7 @@ export const LkAiProviderManager = defineComponent({
                   h(LkInput, {
                     type: 'password',
                     modelValue: keySecret.value,
+                    disablePasswordManagers: true,
                     placeholder: isEditKey ? '留空则保留现有密钥' : '请输入 API Key',
                     'data-field': 'api-key',
                     'onUpdate:modelValue': (v: string) => { keySecret.value = v },
@@ -1179,124 +1470,80 @@ export const LkAiProviderManager = defineComponent({
                     () => '添加',
                   ),
                 ]),
-                pickerOpen.value
-                  ? h('div', { class: 'lk-ai-picker', 'data-panel': 'model-picker' }, [
-                      h('div', { class: 'lk-ai-picker__header' }, [
-                        h('div', { class: 'lk-ai-picker__search' }, [
-                          h(LkInput, {
-                            modelValue: pickerSearch.value,
-                            placeholder: '搜索模型 ID...',
-                            'data-field': 'model-search',
-                            'onUpdate:modelValue': (v: string) => { pickerSearch.value = v },
-                          }),
-                        ]),
-                        h(
-                          'span',
-                          { class: 'lk-ai-picker__count' },
-                          `已选 ${selectedDiscoveredCount.value} / ${discoveredModels.value.length}`,
-                        ),
-                        h(
-                          LkButton,
-                          {
-                            size: 'sm',
-                            variant: 'ghost',
-                            'data-action': 'close-picker',
-                            onClick: () => { pickerOpen.value = false },
-                          },
-                          () => '收起',
-                        ),
-                      ]),
-                      filteredDiscoveredModels.value.length > 0
-                        ? h(
-                            'div',
-                            { class: 'lk-ai-picker__list' },
-                            filteredDiscoveredModels.value.map((model) => {
-                              const selected = selectedModelIdSet.value.has(model.id)
-                              const inferredProto =
-                                model.protocol ?? inferProtocolForModel(model.id, keyProtocol.value)
-                              return h(
-                                'button',
-                                {
-                                  key: model.id,
-                                  type: 'button',
-                                  class: ['lk-ai-picker__item', selected && 'lk-ai-picker__item--selected'],
-                                  'data-picker-model': model.id,
-                                  'aria-pressed': selected ? 'true' : 'false',
-                                  onClick: () => toggleDiscoveredModel(model),
-                                },
-                                [
-                                  h('span', { class: 'lk-ai-picker__item-main' }, [
-                                    h('span', { class: 'lk-ai-mono' }, model.id),
-                                    model.label && model.label !== model.id
-                                      ? h('span', { class: 'lk-ai-picker__item-label' }, model.label)
-                                      : null,
-                                  ]),
-                                  h('span', { class: 'lk-ai-picker__item-meta' }, [
-                                    h(
-                                      'span',
-                                      { class: 'lk-ai-picker__item-proto' },
-                                      AI_PROTOCOL_SHORT_LABELS[inferredProto],
-                                    ),
-                                    h('span', { class: 'lk-ai-picker__item-state' }, selected ? '已选' : '选择'),
-                                  ]),
-                                ],
-                              )
-                            }),
-                          )
-                        : h(
-                            'div',
-                            { class: 'lk-ai-picker__empty' },
-                            discoveredModels.value.length === 0
-                              ? '未发现可用模型，请手动输入模型 ID 添加。'
-                              : '无匹配模型。',
-                          ),
-                    ])
-                  : null,
+                renderPickerPanel(),
                 keyModels.value.length > 0
                   ? h(
                       'div',
                       { class: 'lk-ai-model-list' },
                       keyModels.value.map((draft, idx) => {
                         const isDefault = draft.id === defaultModelId
+                        const isRowTesting = testingDrawerModelId.value === draft.id
                         return h(
                           'div',
                           { key: draft.id, class: 'lk-ai-model-row', 'data-model-row': draft.id },
                           [
-                            h('span', { class: 'lk-ai-model-row__id lk-ai-mono' }, draft.id),
-                            h('div', { class: 'lk-ai-model-row__proto' }, [
-                              h(LkSelect, {
-                                modelValue: draft.protocol,
-                                options: shortProtocolOptions,
-                                size: 'sm',
-                                block: true,
-                                teleportTo: props.teleportTo,
-                                'onUpdate:modelValue': (v: string) => {
-                                  draft.protocol = v as AiProtocol
-                                },
-                              }),
+                            h('div', { class: 'lk-ai-model-row__main' }, [
+                              h('span', { class: 'lk-ai-model-row__id lk-ai-mono' }, draft.id),
+                              h('div', { class: 'lk-ai-model-row__label' }, [
+                                h(LkInput, {
+                                  modelValue: draft.label,
+                                  placeholder: '显示名称（选填）',
+                                  'data-field': 'model-label',
+                                  'onUpdate:modelValue': (v: string) => { draft.label = v },
+                                }),
+                              ]),
                             ]),
-                            h(
-                              'button',
-                              {
-                                type: 'button',
-                                class: ['lk-ai-chip-btn', isDefault && 'lk-ai-chip-btn--active'],
-                                'data-action': 'set-default-model',
-                                'aria-pressed': isDefault ? 'true' : 'false',
-                                onClick: () => { keyDefaultModelId.value = draft.id },
-                              },
-                              isDefault ? '默认' : '设为默认',
-                            ),
-                            h(
-                              LkButton,
-                              {
-                                size: 'sm',
-                                variant: 'danger-ghost',
-                                'data-action': 'remove-model',
-                                'aria-label': `移除模型 ${draft.id}`,
-                                onClick: () => removeModelDraft(idx),
-                              },
-                              () => '移除',
-                            ),
+                            h('div', { class: 'lk-ai-model-row__actions' }, [
+                              h('div', { class: 'lk-ai-model-row__proto' }, [
+                                h(LkSelect, {
+                                  modelValue: draft.protocol,
+                                  options: shortProtocolOptions,
+                                  size: 'sm',
+                                  block: true,
+                                  teleportTo: props.teleportTo,
+                                  'onUpdate:modelValue': (v: string) => {
+                                    draft.protocol = v as AiProtocol
+                                  },
+                                }),
+                              ]),
+                              h(
+                                'button',
+                                {
+                                  type: 'button',
+                                  class: ['lk-ai-chip-btn', isDefault && 'lk-ai-chip-btn--active'],
+                                  'data-action': 'set-default-model',
+                                  'aria-pressed': isDefault ? 'true' : 'false',
+                                  onClick: () => { keyDefaultModelId.value = draft.id },
+                                },
+                                isDefault ? '默认' : '设为默认',
+                              ),
+                              h(
+                                LkButton,
+                                {
+                                  size: 'sm',
+                                  variant: 'ghost',
+                                  icon: true,
+                                  loading: isRowTesting,
+                                  disabled: saving.value || discovering.value || dialogTesting.value,
+                                  'aria-label': `测试模型 ${draft.id}`,
+                                  'data-action': 'test-drawer-model',
+                                  onClick: () => void handleDrawerTestConnection(draft),
+                                },
+                                () => renderPlugIcon(14),
+                              ),
+                              h(
+                                LkButton,
+                                {
+                                  size: 'sm',
+                                  variant: 'danger-ghost',
+                                  icon: true,
+                                  'data-action': 'remove-model',
+                                  'aria-label': `移除模型 ${draft.id}`,
+                                  onClick: () => removeModelDraft(idx),
+                                },
+                                () => renderTrashIcon(14),
+                              ),
+                            ]),
                           ],
                         )
                       }),
@@ -1307,7 +1554,10 @@ export const LkAiProviderManager = defineComponent({
                 'details',
                 { class: 'lk-ai-advanced', 'data-section': 'advanced-options' },
                 [
-                  h('summary', { class: 'lk-ai-advanced__summary' }, [renderChevronIcon(), '高级选项']),
+                  h('summary', { class: 'lk-ai-advanced__summary' }, [
+                    renderChevronRightIcon(14, 'lk-ai-advanced__chevron'),
+                    '高级选项',
+                  ]),
                   h('div', { class: 'lk-ai-advanced__body' }, [
                     h('label', { class: 'lk-ai-field' }, [
                       h(
@@ -1372,26 +1622,40 @@ export const LkAiProviderManager = defineComponent({
                 : null,
             ]),
           footer: () =>
-            h('div', { class: 'lk-ai-dialog-footer' }, [
-              h(
-                LkButton,
-                {
-                  variant: 'secondary',
-                  loading: dialogTesting.value,
-                  disabled: saving.value || discovering.value,
-                  'data-action': 'dialog-test-connection',
-                  onClick: () => void handleDialogTestConnection(),
-                },
-                () => '测试连接',
-              ),
-              h('div', { class: 'lk-ai-dialog-footer__right' }, [
+            h('div', { class: 'lk-ai-drawer-footer' }, [
+              h('div', { class: 'lk-ai-drawer-footer__left' }, [
+                isEditKey
+                  ? h(
+                      LkButton,
+                      {
+                        variant: 'danger-ghost',
+                        disabled: saving.value,
+                        'data-action': 'drawer-delete-key',
+                        onClick: requestDeleteEditingKey,
+                      },
+                      () => '删除',
+                    )
+                  : null,
+              ]),
+              h('div', { class: 'lk-ai-drawer-footer__right' }, [
+                h(
+                  LkButton,
+                  {
+                    variant: 'secondary',
+                    loading: dialogTesting.value && !testingDrawerModelId.value,
+                    disabled: saving.value || discovering.value,
+                    'data-action': 'dialog-test-connection',
+                    onClick: () => void handleDrawerTestConnection(),
+                  },
+                  () => '测试连接',
+                ),
                 h(
                   LkButton,
                   {
                     variant: 'secondary',
                     disabled: saving.value,
                     'data-action': 'dialog-cancel',
-                    onClick: closeFormDialog,
+                    onClick: closeFormDrawer,
                   },
                   () => '取消',
                 ),
@@ -1401,7 +1665,7 @@ export const LkAiProviderManager = defineComponent({
                     variant: 'primary',
                     loading: saving.value,
                     'data-action': 'dialog-save',
-                    onClick: () => void saveFormDialog(),
+                    onClick: () => void saveFormDrawer(),
                   },
                   () => '保存',
                 ),
@@ -1411,13 +1675,29 @@ export const LkAiProviderManager = defineComponent({
       )
     }
 
-    return () =>
-      h('div', { class: 'lk-ai-manager' }, [
+    return () => {
+      const routesNode = renderRoutesSection()
+      const listNode: VNode =
+        providers.value.length > 0
+          ? h('div', { class: 'lk-ai-manager__list' }, providers.value.map(renderProviderCard))
+          : h(
+              LkEmpty,
+              {
+                title: '暂无 AI 供应商',
+                description: props.canManage ? '点击右上角“新增供应商”开始配置。' : '请联系管理员配置模型供应商。',
+                dashed: true,
+              },
+              props.canManage
+                ? {
+                    action: () =>
+                      h(LkButton, { variant: 'primary', onClick: openCreateProvider }, () => '新增供应商'),
+                  }
+                : undefined,
+            )
+
+      return h('div', { class: 'lk-ai-manager' }, [
         h('div', { class: 'lk-ai-manager__toolbar' }, [
-          h('div', { class: 'lk-ai-manager__heading' }, [
-            h('h2', { class: 'lk-ai-manager__title' }, 'AI 供应商与模型'),
-            h('p', { class: 'lk-ai-manager__subtitle' }, '集中管理多协议模型接口、加密密钥与场景路由。'),
-          ]),
+          h('h2', { class: 'lk-ai-manager__title' }, 'AI 供应商与模型'),
           h('div', { class: 'lk-ai-manager__toolbar-actions' }, [
             h(
               LkButton,
@@ -1438,28 +1718,15 @@ export const LkAiProviderManager = defineComponent({
               : null,
           ]),
         ]),
+        renderUsageStrip(),
         notice.value
           ? h(LkNotice, { tone: notice.value.tone, title: notice.value.title }, () => notice.value!.message)
           : null,
-        providers.value.length > 0
-          ? h('div', { class: 'lk-ai-manager__list' }, providers.value.map(renderProviderCard))
-          : h(
-              LkEmpty,
-              {
-                title: '暂无 AI 供应商',
-                description: props.canManage ? '点击右上角“新增供应商”开始配置。' : '请联系管理员配置模型供应商。',
-                dashed: true,
-              },
-              props.canManage
-                ? {
-                    action: () =>
-                      h(LkButton, { variant: 'primary', onClick: openCreateProvider }, () => '新增供应商'),
-                  }
-                : undefined,
-            ),
-        renderRoutesSection(),
+        props.routesFirst ? routesNode : null,
+        listNode,
+        !props.routesFirst ? routesNode : null,
         renderEditProviderDialog(),
-        renderFormDialog(),
+        renderFormDrawer(),
         h(LkConfirmDialog, {
           open: confirmState.value !== null,
           title: confirmState.value?.title ?? '确认删除',
@@ -1473,5 +1740,6 @@ export const LkAiProviderManager = defineComponent({
           onCancel: () => { confirmState.value = null },
         }),
       ])
+    }
   },
 })

@@ -7,6 +7,7 @@ import {
   validateModelsInput,
   type AiDiscoverModelsInput,
   type AiFeatureRoute,
+  type AiFeatureRouteInput,
   type AiModelEntry,
   type AiProtocol,
   type AiProvider,
@@ -15,6 +16,8 @@ import {
   type AiProviderKeyInput,
   type AiTestConnectionInput,
   type AiTestKeyResult,
+  type AiUsageFeatureStats,
+  type AiUsageSummary,
   type ProviderPresetId,
   type ProviderVisibility,
 } from '../core/index.js'
@@ -65,6 +68,18 @@ export interface ResolvedAiModel {
   protocol: AiProtocol
 }
 
+export interface RecordAiUsageInput {
+  feature: string
+  providerId: string
+  modelId: string
+  ok: boolean
+  latencyMs: number
+  inputTokens?: number
+  outputTokens?: number
+  cachedTokens?: number
+  date?: string
+}
+
 export class AiProviderError extends Error {
   readonly status: number
   readonly code: string
@@ -99,6 +114,11 @@ interface KeyRow {
   models_json: string
   is_default: number
   default_model_id: string | null
+  last_test_ok?: number | null
+  last_test_model?: string | null
+  last_test_latency_ms?: number | null
+  last_test_message?: string | null
+  last_tested_at?: number | null
   created_at: number
   updated_at: number
 }
@@ -115,7 +135,20 @@ interface RouteRow {
   feature: string
   key_id: string | null
   model_id: string | null
+  fallback_key_id?: string | null
+  fallback_model_id?: string | null
+  enabled?: number | null
   updated_at: number
+}
+
+interface UsageAggregateRow {
+  feature: string
+  requests: number | null
+  errors: number | null
+  input_tokens: number | null
+  output_tokens: number | null
+  cached_tokens: number | null
+  total_latency_ms: number | null
 }
 
 function requiredText(value: unknown, label: string, maxLen = 128): string {
@@ -149,9 +182,46 @@ function toPublicKey(row: PublicKeyRow): AiProviderKey {
     models: parseModelsJson(row.models_json),
     is_default: row.is_default === 1,
     default_model_id: row.default_model_id,
+    last_test_ok:
+      row.last_test_ok === null || row.last_test_ok === undefined ? null : row.last_test_ok === 1,
+    last_test_model: row.last_test_model ?? null,
+    last_test_latency_ms: row.last_test_latency_ms ?? null,
+    last_test_message: row.last_test_message ?? null,
+    last_tested_at: row.last_tested_at ?? null,
     created_at: row.created_at,
     updated_at: row.updated_at,
   }
+}
+
+function toPublicRoute(row: RouteRow): AiFeatureRoute {
+  return {
+    feature: row.feature,
+    key_id: row.key_id,
+    model_id: row.model_id,
+    fallback_key_id: row.fallback_key_id ?? null,
+    fallback_model_id: row.fallback_model_id ?? null,
+    enabled: row.enabled !== 0,
+    updated_at: row.updated_at,
+  }
+}
+
+function redactSecretMessage(message: string, rawApiKey?: string): string {
+  let out = message
+  if (rawApiKey) {
+    out = out.split(rawApiKey).join('[REDACTED]')
+    const trimmed = rawApiKey.trim()
+    if (trimmed) out = out.split(trimmed).join('[REDACTED]')
+  }
+  return out.slice(0, 500)
+}
+
+function utcDateString(offsetDays = 0): string {
+  return new Date(Date.now() + offsetDays * 86_400_000).toISOString().slice(0, 10)
+}
+
+function clampNonNegInt(value: number | undefined): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return 0
+  return Math.floor(value)
 }
 
 function isVisibleTo(row: { visibility: string; created_by: string }, scope?: AiProviderScope): boolean {
@@ -248,7 +318,9 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
       ? db
           .prepare(
             `SELECT k.id, k.provider_id, k.label, k.api_key_hint, k.default_protocol,
-                    k.base_url_override, k.models_json, k.is_default, k.default_model_id, k.created_at, k.updated_at
+                    k.base_url_override, k.models_json, k.is_default, k.default_model_id,
+                    k.last_test_ok, k.last_test_model, k.last_test_latency_ms, k.last_test_message, k.last_tested_at,
+                    k.created_at, k.updated_at
              FROM ai_provider_keys k
              INNER JOIN ai_providers p ON p.id = k.provider_id
              WHERE p.visibility = 'team' OR p.created_by = ?1
@@ -257,7 +329,9 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
           .bind(scope.actorId)
       : db.prepare(
           `SELECT k.id, k.provider_id, k.label, k.api_key_hint, k.default_protocol,
-                  k.base_url_override, k.models_json, k.is_default, k.default_model_id, k.created_at, k.updated_at
+                  k.base_url_override, k.models_json, k.is_default, k.default_model_id,
+                  k.last_test_ok, k.last_test_model, k.last_test_latency_ms, k.last_test_message, k.last_tested_at,
+                  k.created_at, k.updated_at
            FROM ai_provider_keys k
            INNER JOIN ai_providers p ON p.id = k.provider_id
            WHERE p.visibility = 'team'
@@ -488,6 +562,14 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
           )
           .bind(now, id)
           .run()
+        await db
+          .prepare(
+            `UPDATE ai_feature_routes
+             SET fallback_key_id = NULL, fallback_model_id = NULL, updated_at = ?1
+             WHERE fallback_key_id IN (SELECT id FROM ai_provider_keys WHERE provider_id = ?2)`,
+          )
+          .bind(now, id)
+          .run()
       }
       const defaultKey = await db
         .prepare(
@@ -513,6 +595,14 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
         `UPDATE ai_feature_routes
          SET key_id = NULL, model_id = NULL, updated_at = ?1
          WHERE key_id IN (SELECT id FROM ai_provider_keys WHERE provider_id = ?2)`,
+      )
+      .bind(now, id)
+      .run()
+    await db
+      .prepare(
+        `UPDATE ai_feature_routes
+         SET fallback_key_id = NULL, fallback_model_id = NULL, updated_at = ?1
+         WHERE fallback_key_id IN (SELECT id FROM ai_provider_keys WHERE provider_id = ?2)`,
       )
       .bind(now, id)
       .run()
@@ -697,6 +787,22 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
             .run()
         }
       }
+      const boundFallbackRoutes = await db
+        .prepare(
+          'SELECT feature, fallback_model_id FROM ai_feature_routes WHERE fallback_key_id = ?1 AND fallback_model_id IS NOT NULL',
+        )
+        .bind(keyId)
+        .all<{ feature: string; fallback_model_id: string }>()
+      for (const route of boundFallbackRoutes.results ?? []) {
+        if (!modelIds.has(route.fallback_model_id)) {
+          await db
+            .prepare(
+              'UPDATE ai_feature_routes SET fallback_model_id = NULL, updated_at = ?1 WHERE feature = ?2',
+            )
+            .bind(now, route.feature)
+            .run()
+        }
+      }
     }
 
     if (isDefault === 1) {
@@ -725,6 +831,12 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
       .prepare('UPDATE ai_feature_routes SET key_id = NULL, model_id = NULL, updated_at = ?1 WHERE key_id = ?2')
       .bind(now, keyId)
       .run()
+    await db
+      .prepare(
+        'UPDATE ai_feature_routes SET fallback_key_id = NULL, fallback_model_id = NULL, updated_at = ?1 WHERE fallback_key_id = ?2',
+      )
+      .bind(now, keyId)
+      .run()
     await db.prepare('DELETE FROM ai_provider_keys WHERE id = ?1').bind(keyId).run()
     return { ok: true }
   }
@@ -733,34 +845,51 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
     const query = scope?.actorId
       ? db
           .prepare(
-            `SELECT r.feature, r.key_id, r.model_id, r.updated_at
+            `SELECT r.feature, r.key_id, r.model_id, r.fallback_key_id, r.fallback_model_id, r.enabled, r.updated_at
              FROM ai_feature_routes r
              LEFT JOIN ai_provider_keys k ON k.id = r.key_id
              LEFT JOIN ai_providers p ON p.id = k.provider_id
-             WHERE r.key_id IS NULL OR p.visibility = 'team' OR p.created_by = ?1
+             LEFT JOIN ai_provider_keys fk ON fk.id = r.fallback_key_id
+             LEFT JOIN ai_providers fp ON fp.id = fk.provider_id
+             WHERE (r.key_id IS NULL OR p.visibility = 'team' OR p.created_by = ?1)
+               AND (r.fallback_key_id IS NULL OR fp.visibility = 'team' OR fp.created_by = ?1)
              ORDER BY r.feature ASC`,
           )
           .bind(scope.actorId)
       : db.prepare(
-          `SELECT r.feature, r.key_id, r.model_id, r.updated_at
+          `SELECT r.feature, r.key_id, r.model_id, r.fallback_key_id, r.fallback_model_id, r.enabled, r.updated_at
            FROM ai_feature_routes r
            LEFT JOIN ai_provider_keys k ON k.id = r.key_id
            LEFT JOIN ai_providers p ON p.id = k.provider_id
-           WHERE r.key_id IS NULL OR p.visibility = 'team'
+           LEFT JOIN ai_provider_keys fk ON fk.id = r.fallback_key_id
+           LEFT JOIN ai_providers fp ON fp.id = fk.provider_id
+           WHERE (r.key_id IS NULL OR p.visibility = 'team')
+             AND (r.fallback_key_id IS NULL OR fp.visibility = 'team')
            ORDER BY r.feature ASC`,
         )
     const res = await query.all<RouteRow>()
-    return res.results ?? []
+    return (res.results ?? []).map(toPublicRoute)
   }
 
   const setRoute = async (
     feature: string,
-    input: { key_id: string | null; model_id?: string | null },
+    input: AiFeatureRouteInput,
     scope?: AiProviderScope,
   ): Promise<AiFeatureRoute> => {
     const cleanFeature = requiredText(feature, '场景标识', 128)
     const keyId = input.key_id ? requiredText(input.key_id, '密钥 ID', 128) : null
     const modelId = input.model_id ? requiredText(input.model_id, '模型 ID', 256) : null
+    const fallbackKeyId = input.fallback_key_id
+      ? requiredText(input.fallback_key_id, '备用密钥 ID', 128)
+      : null
+    const fallbackModelId = input.fallback_model_id
+      ? requiredText(input.fallback_model_id, '备用模型 ID', 256)
+      : null
+
+    if (input.enabled !== undefined && typeof input.enabled !== 'boolean') {
+      throw new AiProviderError(400, 'VALIDATION_ERROR', 'enabled 必须是布尔值。')
+    }
+    const enabled = input.enabled ?? true
 
     if (keyId) {
       const key = await getVisibleKey(keyId, scope)
@@ -775,16 +904,47 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
       throw new AiProviderError(400, 'VALIDATION_ERROR', '未指定密钥时不能单独指定模型。')
     }
 
+    if (fallbackKeyId) {
+      const fbKey = await getVisibleKey(fallbackKeyId, scope)
+      if (!fbKey) throw new AiProviderError(404, 'NOT_FOUND', '备用路由引用的密钥不存在或无权访问。')
+      if (fbKey.provider_visibility !== 'team') {
+        throw new AiProviderError(400, 'VALIDATION_ERROR', '备用场景路由仅支持绑定团队共享密钥。')
+      }
+      if (
+        fallbackModelId &&
+        !parseModelsJson(fbKey.models_json).some((item) => item.id === fallbackModelId)
+      ) {
+        throw new AiProviderError(400, 'VALIDATION_ERROR', '备用路由引用的模型不在该密钥的模型列表中。')
+      }
+    } else if (fallbackModelId) {
+      throw new AiProviderError(400, 'VALIDATION_ERROR', '未指定备用密钥时不能单独指定备用模型。')
+    }
+
     const updatedAt = Date.now()
     await db
       .prepare(
-        `INSERT INTO ai_feature_routes (feature, key_id, model_id, updated_at)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(feature) DO UPDATE SET key_id = excluded.key_id, model_id = excluded.model_id, updated_at = excluded.updated_at`,
+        `INSERT INTO ai_feature_routes (
+          feature, key_id, model_id, fallback_key_id, fallback_model_id, enabled, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(feature) DO UPDATE SET
+           key_id = excluded.key_id,
+           model_id = excluded.model_id,
+           fallback_key_id = excluded.fallback_key_id,
+           fallback_model_id = excluded.fallback_model_id,
+           enabled = excluded.enabled,
+           updated_at = excluded.updated_at`,
       )
-      .bind(cleanFeature, keyId, modelId, updatedAt)
+      .bind(cleanFeature, keyId, modelId, fallbackKeyId, fallbackModelId, enabled ? 1 : 0, updatedAt)
       .run()
-    return { feature: cleanFeature, key_id: keyId, model_id: modelId, updated_at: updatedAt }
+    return {
+      feature: cleanFeature,
+      key_id: keyId,
+      model_id: modelId,
+      fallback_key_id: fallbackKeyId,
+      fallback_model_id: fallbackModelId,
+      enabled,
+      updated_at: updatedAt,
+    }
   }
 
   const deleteRoute = async (feature: string): Promise<{ ok: true }> => {
@@ -848,27 +1008,95 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
     return null
   }
 
+  const resolveTargetsForFeature = async (
+    feature: string,
+    scope?: AiProviderScope,
+  ): Promise<ResolvedAiModel[]> => {
+    const route = await db
+      .prepare(
+        `SELECT feature, key_id, model_id, fallback_key_id, fallback_model_id, enabled, updated_at
+         FROM ai_feature_routes WHERE feature = ?1`,
+      )
+      .bind(feature)
+      .first<RouteRow>()
+    if (route && route.enabled === 0) return []
+
+    const targets: ResolvedAiModel[] = []
+    const seen = new Set<string>()
+    const pushUnique = (item: ResolvedAiModel | null) => {
+      if (!item) return
+      const key = `${item.keyId}::${item.model}`
+      if (seen.has(key)) return
+      seen.add(key)
+      targets.push(item)
+    }
+
+    let primary: ResolvedAiModel | null = null
+    if (route?.key_id) {
+      primary = await resolveModelByKey(route.key_id, route.model_id ?? undefined, scope)
+      if (!primary) primary = await resolveModelByKey(route.key_id, undefined, scope)
+    }
+    if (!primary) {
+      primary = await resolveDefaultModel(scope)
+    }
+    pushUnique(primary)
+
+    if (route?.fallback_key_id) {
+      let fallback = await resolveModelByKey(
+        route.fallback_key_id,
+        route.fallback_model_id ?? undefined,
+        scope,
+      )
+      if (!fallback) fallback = await resolveModelByKey(route.fallback_key_id, undefined, scope)
+      pushUnique(fallback)
+    }
+
+    return targets
+  }
+
   const resolveModelForFeature = async (
     feature: string,
     scope?: AiProviderScope,
   ): Promise<ResolvedAiModel | null> => {
-    const route = await db
-      .prepare('SELECT feature, key_id, model_id, updated_at FROM ai_feature_routes WHERE feature = ?1')
-      .bind(feature)
-      .first<RouteRow>()
-    if (route?.key_id) {
-      const targeted = await resolveModelByKey(route.key_id, route.model_id ?? undefined, scope)
-      if (targeted) return targeted
-      const keyFallback = await resolveModelByKey(route.key_id, undefined, scope)
-      if (keyFallback) return keyFallback
-    }
-    return resolveDefaultModel(scope)
+    const targets = await resolveTargetsForFeature(feature, scope)
+    return targets[0] ?? null
+  }
+
+  const persistKeyTestResult = async (
+    keyId: string,
+    result: AiTestKeyResult,
+    rawApiKey?: string,
+  ): Promise<void> => {
+    const safeMessage = redactSecretMessage(result.message, rawApiKey)
+    await db
+      .prepare(
+        `UPDATE ai_provider_keys
+         SET last_test_ok = ?1, last_test_model = ?2, last_test_latency_ms = ?3,
+             last_test_message = ?4, last_tested_at = ?5
+         WHERE id = ?6`,
+      )
+      .bind(
+        result.ok ? 1 : 0,
+        result.model || null,
+        clampNonNegInt(result.latencyMs),
+        safeMessage,
+        Date.now(),
+        keyId,
+      )
+      .run()
   }
 
   const resolveAdhocTarget = async (
     input: { key_id?: unknown; api_key?: unknown; base_url?: unknown; protocol?: unknown },
     scope?: AiProviderScope,
-  ): Promise<{ row: KeyJoinRow | null; apiKey: string; baseUrl: string; protocol?: AiProtocol }> => {
+  ): Promise<{
+    row: KeyJoinRow | null
+    apiKey: string
+    baseUrl: string
+    protocol?: AiProtocol
+    hasUnsavedApiKey: boolean
+    storedEffectiveBaseUrl?: string
+  }> => {
     const readOptStr = (value: unknown, fieldLabel: string): string => {
       if (value === undefined || value === null) return ''
       if (typeof value !== 'string') {
@@ -907,14 +1135,27 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
           '未重新提供 API Key 时，不允许将已保存密钥用于跨源 Base URL。',
         )
       }
-      return { row, apiKey, baseUrl, protocol: explicitProtocol }
+      return {
+        row,
+        apiKey,
+        baseUrl,
+        protocol: explicitProtocol,
+        hasUnsavedApiKey: Boolean(rawApiKey),
+        storedEffectiveBaseUrl,
+      }
     }
 
     if (!rawApiKey) {
       throw new AiProviderError(400, 'VALIDATION_ERROR', '请提供 API Key 或已保存的密钥 ID。')
     }
     const baseUrl = validateUrl(requiredText(rawBaseUrl, 'Base URL', 2048))
-    return { row: null, apiKey: rawApiKey, baseUrl, protocol: explicitProtocol }
+    return {
+      row: null,
+      apiKey: rawApiKey,
+      baseUrl,
+      protocol: explicitProtocol,
+      hasUnsavedApiKey: true,
+    }
   }
 
   const discoverModels = async (
@@ -973,7 +1214,7 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
       protocol = target.protocol ?? inferProtocolForModel(model, 'openai_chat')
     }
 
-    return testModelKey({
+    const result = await testModelKey({
       baseUrl: target.baseUrl,
       apiKey: target.apiKey,
       model,
@@ -982,6 +1223,17 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
       allowedHosts: options.allowedHosts,
       fetcher,
     })
+
+    if (
+      target.row &&
+      !target.hasUnsavedApiKey &&
+      target.storedEffectiveBaseUrl &&
+      new URL(target.baseUrl).origin === new URL(target.storedEffectiveBaseUrl).origin
+    ) {
+      await persistKeyTestResult(target.row.id, result, target.apiKey)
+    }
+
+    return result
   }
 
   const testKey = async (
@@ -992,7 +1244,7 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
   ): Promise<AiTestKeyResult> => {
     const resolved = await resolveModelByKey(keyId, modelId, scope)
     if (!resolved) throw new AiProviderError(404, 'NOT_FOUND', '密钥或模型不存在。')
-    return testModelKey({
+    const result = await testModelKey({
       baseUrl: resolved.baseUrl,
       apiKey: resolved.apiKey,
       model: resolved.model,
@@ -1001,6 +1253,120 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
       allowedHosts: options.allowedHosts,
       fetcher,
     })
+    await persistKeyTestResult(resolved.keyId, result, resolved.apiKey)
+    return result
+  }
+
+  const recordUsage = async (entry: RecordAiUsageInput): Promise<void> => {
+    const date =
+      entry.date && /^\d{4}-\d{2}-\d{2}$/.test(entry.date) ? entry.date : utcDateString(0)
+    const feature = requiredText(entry.feature, '场景标识', 128)
+    const providerId = requiredText(entry.providerId, '供应商 ID', 128)
+    const modelId = requiredText(entry.modelId, '模型 ID', 256)
+    const errors = entry.ok ? 0 : 1
+    const inputTokens = clampNonNegInt(entry.inputTokens)
+    const outputTokens = clampNonNegInt(entry.outputTokens)
+    const cachedTokens = clampNonNegInt(entry.cachedTokens)
+    const latencyMs = clampNonNegInt(entry.latencyMs)
+
+    await db
+      .prepare(
+        `INSERT INTO ai_usage_daily (
+          date, feature, provider_id, model_id, requests, errors,
+          input_tokens, output_tokens, cached_tokens, total_latency_ms
+        ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(date, feature, provider_id, model_id) DO UPDATE SET
+           requests = requests + 1,
+           errors = errors + excluded.errors,
+           input_tokens = input_tokens + excluded.input_tokens,
+           output_tokens = output_tokens + excluded.output_tokens,
+           cached_tokens = cached_tokens + excluded.cached_tokens,
+           total_latency_ms = total_latency_ms + excluded.total_latency_ms`,
+      )
+      .bind(date, feature, providerId, modelId, errors, inputTokens, outputTokens, cachedTokens, latencyMs)
+      .run()
+  }
+
+  const getUsageSummary = async (days = 7, featurePrefix?: string): Promise<AiUsageSummary> => {
+    const clampedDays = Math.min(90, Math.max(1, Math.floor(Number.isFinite(days) ? days : 7)))
+    const startDate = utcDateString(-(clampedDays - 1))
+    const trimmedPrefix = featurePrefix?.trim()
+
+    const query = trimmedPrefix
+      ? db
+          .prepare(
+            `SELECT feature,
+                    SUM(requests) AS requests,
+                    SUM(errors) AS errors,
+                    SUM(input_tokens) AS input_tokens,
+                    SUM(output_tokens) AS output_tokens,
+                    SUM(cached_tokens) AS cached_tokens,
+                    SUM(total_latency_ms) AS total_latency_ms
+             FROM ai_usage_daily
+             WHERE date >= ?1 AND feature LIKE ?2 ESCAPE '\\'
+             GROUP BY feature`,
+          )
+          .bind(startDate, `${trimmedPrefix.replace(/[\\%_]/g, '\\$&')}%`)
+      : db
+          .prepare(
+            `SELECT feature,
+                    SUM(requests) AS requests,
+                    SUM(errors) AS errors,
+                    SUM(input_tokens) AS input_tokens,
+                    SUM(output_tokens) AS output_tokens,
+                    SUM(cached_tokens) AS cached_tokens,
+                    SUM(total_latency_ms) AS total_latency_ms
+             FROM ai_usage_daily
+             WHERE date >= ?1
+             GROUP BY feature`,
+          )
+          .bind(startDate)
+
+    const rows = (await query.all<UsageAggregateRow>()).results ?? []
+    let totalRequests = 0
+    let totalErrors = 0
+    let inputTokens = 0
+    let outputTokens = 0
+    let cachedTokens = 0
+    let totalLatencyMs = 0
+
+    const byFeature: AiUsageFeatureStats[] = rows.map((row) => {
+      const requests = clampNonNegInt(row.requests ?? 0)
+      const errors = clampNonNegInt(row.errors ?? 0)
+      const inT = clampNonNegInt(row.input_tokens ?? 0)
+      const outT = clampNonNegInt(row.output_tokens ?? 0)
+      const cacheT = clampNonNegInt(row.cached_tokens ?? 0)
+      const latMs = clampNonNegInt(row.total_latency_ms ?? 0)
+      totalRequests += requests
+      totalErrors += errors
+      inputTokens += inT
+      outputTokens += outT
+      cachedTokens += cacheT
+      totalLatencyMs += latMs
+      return {
+        feature: row.feature,
+        requests,
+        errors,
+        inputTokens: inT,
+        outputTokens: outT,
+        cachedTokens: cacheT,
+        avgLatencyMs: requests > 0 ? Math.round(latMs / requests) : 0,
+      }
+    })
+
+    byFeature.sort((a, b) => b.requests - a.requests || a.feature.localeCompare(b.feature))
+
+    return {
+      days: clampedDays,
+      totalRequests,
+      totalErrors,
+      successRate: totalRequests > 0 ? (totalRequests - totalErrors) / totalRequests : 0,
+      inputTokens,
+      outputTokens,
+      cachedTokens,
+      avgLatencyMs: totalRequests > 0 ? Math.round(totalLatencyMs / totalRequests) : 0,
+      byFeature,
+    }
   }
 
   return {
@@ -1015,10 +1381,13 @@ export function createD1AiProviderStore(db: D1DatabaseLike, options: D1AiProvide
     setRoute,
     deleteRoute,
     resolveModelByKey,
+    resolveTargetsForFeature,
     resolveModelForFeature,
     discoverModels,
     testConnection,
     testKey,
+    recordUsage,
+    getUsageSummary,
   }
 }
 

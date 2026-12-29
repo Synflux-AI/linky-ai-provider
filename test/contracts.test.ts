@@ -20,10 +20,11 @@ function walkFiles(dir: string): string[] {
 
 describe('contracts and package hygiene', () => {
   it('exposes contract registry and markdown docs', () => {
-    expect(AI_PROVIDER_API_ENDPOINTS.length).toBeGreaterThanOrEqual(13)
+    expect(AI_PROVIDER_API_ENDPOINTS.length).toBeGreaterThanOrEqual(14)
     const paths = AI_PROVIDER_API_ENDPOINTS.map((e) => `${e.method} ${e.path}`)
     expect(paths).toContain('POST /models/discover')
     expect(paths).toContain('POST /test')
+    expect(paths).toContain('GET /usage')
     expect(AI_PROVIDER_ERROR_CODES).toContain('INVALID_URL')
     expect(AI_PROVIDER_ERROR_CODES).toContain('UPSTREAM_ERROR')
     expect(AI_PROVIDER_UI_INVARIANTS.length).toBeGreaterThanOrEqual(6)

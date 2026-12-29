@@ -1,4 +1,4 @@
-import { type AiDiscoverModelsInput, type AiFeatureRoute, type AiModelEntry, type AiProtocol, type AiProvider, type AiProviderInput, type AiProviderKeyInput, type AiTestConnectionInput, type AiTestKeyResult } from '../core/index.js';
+import { type AiDiscoverModelsInput, type AiFeatureRoute, type AiFeatureRouteInput, type AiModelEntry, type AiProtocol, type AiProvider, type AiProviderInput, type AiProviderKeyInput, type AiTestConnectionInput, type AiTestKeyResult, type AiUsageSummary } from '../core/index.js';
 export interface D1QueryResult<T = Record<string, unknown>> {
     results?: T[];
     success?: boolean;
@@ -35,6 +35,17 @@ export interface ResolvedAiModel {
     model: string;
     protocol: AiProtocol;
 }
+export interface RecordAiUsageInput {
+    feature: string;
+    providerId: string;
+    modelId: string;
+    ok: boolean;
+    latencyMs: number;
+    inputTokens?: number;
+    outputTokens?: number;
+    cachedTokens?: number;
+    date?: string;
+}
 export declare class AiProviderError extends Error {
     readonly status: number;
     readonly code: string;
@@ -62,17 +73,17 @@ export declare function createD1AiProviderStore(db: D1DatabaseLike, options: D1A
         ok: true;
     }>;
     listRoutes: (scope?: AiProviderScope) => Promise<AiFeatureRoute[]>;
-    setRoute: (feature: string, input: {
-        key_id: string | null;
-        model_id?: string | null;
-    }, scope?: AiProviderScope) => Promise<AiFeatureRoute>;
+    setRoute: (feature: string, input: AiFeatureRouteInput, scope?: AiProviderScope) => Promise<AiFeatureRoute>;
     deleteRoute: (feature: string) => Promise<{
         ok: true;
     }>;
     resolveModelByKey: (keyId: string, modelId?: string, scope?: AiProviderScope) => Promise<ResolvedAiModel | null>;
+    resolveTargetsForFeature: (feature: string, scope?: AiProviderScope) => Promise<ResolvedAiModel[]>;
     resolveModelForFeature: (feature: string, scope?: AiProviderScope) => Promise<ResolvedAiModel | null>;
     discoverModels: (input: AiDiscoverModelsInput, scope?: AiProviderScope, fetcher?: typeof fetch) => Promise<AiModelEntry[]>;
     testConnection: (input: AiTestConnectionInput, scope?: AiProviderScope, fetcher?: typeof fetch) => Promise<AiTestKeyResult>;
     testKey: (keyId: string, modelId?: string, scope?: AiProviderScope, fetcher?: typeof fetch) => Promise<AiTestKeyResult>;
+    recordUsage: (entry: RecordAiUsageInput) => Promise<void>;
+    getUsageSummary: (days?: number, featurePrefix?: string) => Promise<AiUsageSummary>;
 };
 export type D1AiProviderStore = ReturnType<typeof createD1AiProviderStore>;

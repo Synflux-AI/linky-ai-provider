@@ -65,6 +65,14 @@ function optionalStringField(value: unknown, fieldName: string): string | null {
   return trimmed || null
 }
 
+function optionalBooleanField(value: unknown, fieldName: string): boolean | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'boolean') {
+    throw new AiProviderError(400, 'VALIDATION_ERROR', `${fieldName} 必须是布尔值。`)
+  }
+  return value
+}
+
 function requireManage(ctx: AiProviderRequestContext): void {
   if (!ctx.canManage) {
     throw new AiProviderError(403, 'FORBIDDEN', '无权执行此操作。')
@@ -180,13 +188,49 @@ export async function handleAiProviderRequest(
         const body = await readJsonBody(req)
         const keyId = optionalStringField(body.key_id, 'key_id')
         const modelId = optionalStringField(body.model_id, 'model_id')
-        return jsonResponse(await store.setRoute(feature, { key_id: keyId, model_id: modelId }, scope))
+        const fallbackKeyId =
+          body.fallback_key_id !== undefined
+            ? optionalStringField(body.fallback_key_id, 'fallback_key_id')
+            : undefined
+        const fallbackModelId =
+          body.fallback_model_id !== undefined
+            ? optionalStringField(body.fallback_model_id, 'fallback_model_id')
+            : undefined
+        const enabled = optionalBooleanField(body.enabled, 'enabled')
+        return jsonResponse(
+          await store.setRoute(
+            feature,
+            {
+              key_id: keyId,
+              model_id: modelId,
+              ...(fallbackKeyId !== undefined ? { fallback_key_id: fallbackKeyId } : {}),
+              ...(fallbackModelId !== undefined ? { fallback_model_id: fallbackModelId } : {}),
+              ...(enabled !== undefined ? { enabled } : {}),
+            },
+            scope,
+          ),
+        )
       }
       if (method === 'DELETE') {
         requireManage(ctx)
         return jsonResponse(await store.deleteRoute(feature))
       }
       return jsonResponse({ error: '不支持的请求方法。' }, 405)
+    }
+
+    if (path === '/usage') {
+      if (method !== 'GET') return jsonResponse({ error: '不支持的请求方法。' }, 405)
+      const rawDays = url.searchParams.get('days')
+      let days = 7
+      if (rawDays !== null && rawDays.trim() !== '') {
+        const parsed = Number(rawDays)
+        if (!Number.isFinite(parsed)) {
+          throw new AiProviderError(400, 'VALIDATION_ERROR', 'days 参数必须是数字。')
+        }
+        days = Math.min(90, Math.max(1, Math.floor(parsed)))
+      }
+      const prefix = url.searchParams.get('prefix')?.trim() || undefined
+      return jsonResponse(await store.getUsageSummary(days, prefix))
     }
 
     return null

@@ -1,9 +1,14 @@
 import { describe, expect, it } from 'bun:test'
 import {
+  AiInvokeError,
+  createSseResponse,
   decryptApiKey,
   discoverModels,
   encryptApiKey,
+  invokeJson,
   invokeModel,
+  invokeWithFallback,
+  streamModel,
   testModelKey,
   validateProviderUrl,
 } from '../src/server/index.js'
@@ -162,7 +167,12 @@ describe('invokeModel and testModelKey', () => {
       temperature: 0.2,
       fetcher,
     })
-    expect(r1).toEqual({ text: 'resp-ok', usage: { total_tokens: 10 }, rawStatus: 200 })
+    expect(r1).toEqual({
+      text: 'resp-ok',
+      usage: { total_tokens: 10 },
+      normalizedUsage: { inputTokens: 0, outputTokens: 0, totalTokens: 10 },
+      rawStatus: 200,
+    })
 
     const r2 = await invokeModel({
       baseUrl: 'https://api.anthropic.com/v1/',
@@ -636,5 +646,388 @@ describe('discoverModels', () => {
       expect(msg).not.toContain('sk-padded-invoke-key')
       expect(msg).toContain('rejected [REDACTED] verbatim')
     }
+  })
+})
+
+describe('v0.3 server runtime primitives', () => {
+  it('translates multimodal parts across all 4 protocols and enforces URL SSRF and MIME allowlist', async () => {
+    const captured: Array<{ protocol: string; body: Record<string, unknown> }> = []
+    const fetcher = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      captured.push({ protocol: url, body })
+      if (url.endsWith('/v1/responses')) {
+        return Response.json({
+          output_text: 'ok',
+          usage: { input_tokens: 10, output_tokens: 5, input_tokens_details: { cached_tokens: 3 }, total_tokens: 15 },
+        })
+      }
+      if (url.endsWith('/v1/messages')) {
+        return Response.json({
+          content: [{ type: 'text', text: 'ok' }],
+          usage: { input_tokens: 12, output_tokens: 6, cache_read_input_tokens: 4 },
+        })
+      }
+      if (url.includes('/v1beta/models/')) {
+        return Response.json({
+          candidates: [{ content: { parts: [{ text: 'ok' }] } }],
+          usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 8, cachedContentTokenCount: 5, totalTokenCount: 28 },
+        })
+      }
+      return Response.json({
+        choices: [{ message: { content: 'ok' } }],
+        usage: { prompt_tokens: 14, completion_tokens: 7, prompt_tokens_details: { cached_tokens: 2 }, total_tokens: 21 },
+      })
+    }) as unknown as typeof fetch
+
+    const multimodalMessages = [
+      {
+        role: 'user' as const,
+        content: [
+          { type: 'text' as const, text: 'describe' },
+          { type: 'image_url' as const, url: 'https://cdn.example.com/pic.png', detail: 'high' as const },
+          { type: 'image_base64' as const, mediaType: 'image/webp', data: 'QUJD' },
+        ],
+      },
+    ]
+
+    const r1 = await invokeModel({ baseUrl: 'https://api.openai.com', apiKey: 'sk-mm-1234', model: 'gpt-4.1', protocol: 'openai_responses', messages: multimodalMessages, fetcher })
+    const r2 = await invokeModel({ baseUrl: 'https://api.anthropic.com', apiKey: 'sk-mm-1234', model: 'claude-sonnet-4-5', protocol: 'anthropic_messages', messages: multimodalMessages, fetcher })
+    const r3 = await invokeModel({ baseUrl: 'https://generativelanguage.googleapis.com', apiKey: 'AIzaMM1234', model: 'gemini-2.5-flash', protocol: 'gemini_v1beta', messages: multimodalMessages, fetcher })
+    const r4 = await invokeModel({ baseUrl: 'https://api.openai.com', apiKey: 'sk-mm-1234', model: 'gpt-4o', protocol: 'openai_chat', messages: multimodalMessages, fetcher })
+
+    expect(r1.normalizedUsage).toEqual({ inputTokens: 10, outputTokens: 5, cachedTokens: 3, totalTokens: 15 })
+    expect(r2.normalizedUsage).toEqual({ inputTokens: 12, outputTokens: 6, cachedTokens: 4, totalTokens: 18 })
+    expect(r3.normalizedUsage).toEqual({ inputTokens: 20, outputTokens: 8, cachedTokens: 5, totalTokens: 28 })
+    expect(r4.normalizedUsage).toEqual({ inputTokens: 14, outputTokens: 7, cachedTokens: 2, totalTokens: 21 })
+
+    const respInput = captured[0]!.body.input as Array<{ content: Array<Record<string, unknown>> }>
+    expect(respInput[0]!.content[0]).toEqual({ type: 'input_text', text: 'describe' })
+    expect(respInput[0]!.content[1]).toEqual({ type: 'input_image', image_url: 'https://cdn.example.com/pic.png', detail: 'high' })
+    expect(respInput[0]!.content[2]).toEqual({ type: 'input_image', image_url: 'data:image/webp;base64,QUJD' })
+
+    const anthMsgs = captured[1]!.body.messages as Array<{ content: Array<Record<string, unknown>> }>
+    expect(anthMsgs[0]!.content[1]).toEqual({ type: 'image', source: { type: 'url', url: 'https://cdn.example.com/pic.png' } })
+    expect(anthMsgs[0]!.content[2]).toEqual({ type: 'image', source: { type: 'base64', media_type: 'image/webp', data: 'QUJD' } })
+
+    const gemContents = captured[2]!.body.contents as Array<{ parts: Array<Record<string, unknown>> }>
+    expect(gemContents[0]!.parts[1]).toEqual({ fileData: { fileUri: 'https://cdn.example.com/pic.png', mimeType: 'image/png' } })
+    expect(gemContents[0]!.parts[2]).toEqual({ inlineData: { mimeType: 'image/webp', data: 'QUJD' } })
+
+    const chatMsgs = captured[3]!.body.messages as Array<{ content: Array<Record<string, unknown>> }>
+    expect(chatMsgs[0]!.content[1]).toEqual({ type: 'image_url', image_url: { url: 'https://cdn.example.com/pic.png', detail: 'high' } })
+    expect(chatMsgs[0]!.content[2]).toEqual({ type: 'image_url', image_url: { url: 'data:image/webp;base64,QUJD' } })
+
+    // SSRF and MIME rejections
+    await expect(
+      invokeModel({
+        baseUrl: 'https://api.openai.com',
+        apiKey: 'sk-mm-1234',
+        model: 'gpt-4o',
+        protocol: 'openai_chat',
+        messages: [{ role: 'user', content: [{ type: 'image_url', url: 'http://169.254.169.254/latest' }] }],
+        fetcher,
+      }),
+    ).rejects.toMatchObject({ status: 400, code: 'INVALID_IMAGE_URL' })
+
+    await expect(
+      invokeModel({
+        baseUrl: 'https://api.openai.com',
+        apiKey: 'sk-mm-1234',
+        model: 'gpt-4o',
+        protocol: 'openai_chat',
+        messages: [{ role: 'user', content: [{ type: 'image_base64', mediaType: 'image/svg+xml', data: 'PHN2Zz4=' }] }],
+        fetcher,
+      }),
+    ).rejects.toMatchObject({ status: 400, code: 'INVALID_IMAGE_MIME' })
+  })
+
+  it('diagnoses upstream errors into AiInvokeError with 4KB truncation and secret redaction', async () => {
+    const secret = 'sk-err-diag-secret-999'
+    const cases: Array<{ status: number; body: string; expectedText: string; retryable: boolean; code: string }> = [
+      { status: 401, body: JSON.stringify({ error: { message: `bad key ${secret}` } }), expectedText: '密钥无效或无权限', retryable: false, code: 'AUTH_ERROR' },
+      { status: 429, body: JSON.stringify({ error: { code: 'insufficient_quota', message: 'You exceeded your current quota' } }), expectedText: '余额不足', retryable: false, code: 'INSUFFICIENT_QUOTA' },
+      { status: 402, body: JSON.stringify({ message: 'payment required' }), expectedText: '余额不足', retryable: false, code: 'INSUFFICIENT_QUOTA' },
+      { status: 404, body: JSON.stringify({ error: { code: 'model_not_found', message: 'no such model' } }), expectedText: '模型不存在', retryable: false, code: 'MODEL_NOT_FOUND' },
+      { status: 429, body: JSON.stringify({ error: { message: 'rate limit exceeded' } }), expectedText: '触发限流', retryable: true, code: 'RATE_LIMITED' },
+      { status: 400, body: JSON.stringify({ error: { message: 'invalid parameter' } }), expectedText: '参数或协议不匹配', retryable: false, code: 'BAD_REQUEST' },
+      { status: 503, body: 'x'.repeat(10_000), expectedText: '上游服务异常', retryable: true, code: 'UPSTREAM_5XX' },
+    ]
+
+    for (const c of cases) {
+      let caught: unknown
+      try {
+        await invokeModel({
+          baseUrl: 'https://api.openai.com',
+          apiKey: secret,
+          model: 'gpt-4.1',
+          protocol: 'openai_responses',
+          userPrompt: 'hi',
+          fetcher: (async () => new Response(c.body, { status: c.status })) as unknown as typeof fetch,
+        })
+      } catch (err) {
+        caught = err
+      }
+      expect(caught).toBeInstanceOf(AiInvokeError)
+      const invErr = caught as AiInvokeError
+      expect(invErr.status).toBe(c.status)
+      expect(invErr.code).toBe(c.code)
+      expect(invErr.retryable).toBe(c.retryable)
+      expect(invErr.message).toContain(c.expectedText)
+      expect(invErr.message).not.toContain(secret)
+      expect(invErr.message.length).toBeLessThan(300)
+    }
+
+    const probe = await testModelKey({
+      baseUrl: 'https://api.openai.com',
+      apiKey: secret,
+      model: 'gpt-4.1',
+      protocol: 'openai_responses',
+      fetcher: (async () =>
+        new Response(JSON.stringify({ error: { message: `denied ${secret}` } }), { status: 401 })) as unknown as typeof fetch,
+    })
+    expect(probe.ok).toBe(false)
+    expect(probe.message).toContain('密钥无效或无权限')
+    expect(probe.message).not.toContain(secret)
+  })
+
+  it('supports invokeJson native formatting, fenced extraction, validation, and format retry', async () => {
+    const bodies: Array<{ url: string; body: Record<string, unknown> }> = []
+    let callCount = 0
+    const fetcher = (async (input: string | URL | Request, init?: RequestInit) => {
+      callCount += 1
+      const url = String(input)
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      bodies.push({ url, body })
+      if (url.endsWith('/v1/responses')) {
+        if (callCount === 1) return Response.json({ output_text: 'not valid json yet' })
+        return Response.json({ output_text: '```json\n{"name":"Alice","age":30}\n```' })
+      }
+      if (url.endsWith('/v1/chat/completions')) {
+        return Response.json({ choices: [{ message: { content: 'Result: {"ok":true} done.' } }] })
+      }
+      if (url.includes('/v1beta/models/')) {
+        return Response.json({ candidates: [{ content: { parts: [{ text: '{"ok":true}' }] } }] })
+      }
+      return Response.json({ content: [{ text: '{"ok":true}' }] })
+    }) as unknown as typeof fetch
+
+    const resResp = await invokeJson({
+      baseUrl: 'https://api.openai.com',
+      apiKey: 'sk-json-1234',
+      model: 'gpt-4.1',
+      protocol: 'openai_responses',
+      userPrompt: 'extract',
+      jsonSchema: { name: 'person', schema: { type: 'object' } },
+      validate: (parsed) => {
+        const obj = parsed as { name?: unknown; age?: unknown }
+        if (typeof obj.name !== 'string' || typeof obj.age !== 'number') throw new Error('bad shape')
+        return { name: obj.name, age: obj.age }
+      },
+      fetcher,
+    })
+    expect(resResp.attempts).toBe(2)
+    expect(resResp.data).toEqual({ name: 'Alice', age: 30 })
+    expect((bodies[0]!.body.text as { format: { type: string } }).format.type).toBe('json_schema')
+
+    await invokeJson({ baseUrl: 'https://api.openai.com', apiKey: 'sk-json-1234', model: 'gpt-4o', protocol: 'openai_chat', userPrompt: 'hi', fetcher })
+    expect(bodies[2]!.body.response_format).toEqual({ type: 'json_object' })
+
+    await invokeJson({ baseUrl: 'https://generativelanguage.googleapis.com', apiKey: 'AIzaJson1234', model: 'gemini-2.5-flash', protocol: 'gemini_v1beta', userPrompt: 'hi', fetcher })
+    expect((bodies[3]!.body.generationConfig as { responseMimeType: string }).responseMimeType).toBe('application/json')
+
+    await invokeJson({ baseUrl: 'https://api.anthropic.com', apiKey: 'sk-json-1234', model: 'claude-sonnet-4-5', protocol: 'anthropic_messages', userPrompt: 'hi', fetcher })
+    expect(String(bodies[4]!.body.system)).toContain('JSON')
+  })
+
+  it('streams SSE across all 4 protocols with chunk splits, Anthropic usage merge, secret redaction, and createSseResponse', async () => {
+    const encoder = new TextEncoder()
+    const makeChunkedStream = (parts: string[]) =>
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const part of parts) controller.enqueue(encoder.encode(part))
+          controller.close()
+        },
+      })
+
+    const secret = 'sk-stream-secret-xyz'
+    const respStream = streamModel({
+      baseUrl: 'https://api.openai.com',
+      apiKey: secret,
+      model: 'gpt-4.1',
+      protocol: 'openai_responses',
+      userPrompt: 'hi',
+      fetcher: (async () =>
+        new Response(
+          makeChunkedStream([
+            'data: {"type":"response.output_text.delta","delta":"Hello sk-str',
+            'eam-secret-xyz!"}\n\n',
+            'data: {"type":"response.completed","response":{"usage":{"input_tokens":3,"output_tokens":4,"total_tokens":7}}}\n\n',
+          ]),
+          { status: 200 },
+        )) as unknown as typeof fetch,
+    })
+    const respChunks = []
+    for await (const chunk of respStream) respChunks.push(chunk)
+    const respDone = respChunks.find((c) => c.type === 'done')
+    expect(respDone).toEqual({
+      type: 'done',
+      text: 'Hello [REDACTED]!',
+      usage: { inputTokens: 3, outputTokens: 4, totalTokens: 7 },
+    })
+
+    const anthStream = streamModel({
+      baseUrl: 'https://api.anthropic.com',
+      apiKey: 'sk-anth-stream',
+      model: 'claude-sonnet-4-5',
+      protocol: 'anthropic_messages',
+      userPrompt: 'hi',
+      fetcher: (async () =>
+        new Response(
+          makeChunkedStream([
+            'data: {"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":2}}}\n\n',
+            'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi "}}\n\n',
+            'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"there"}}\n\n',
+            'data: {"type":"message_delta","usage":{"output_tokens":5}}\n\n',
+          ]),
+          { status: 200 },
+        )) as unknown as typeof fetch,
+    })
+    const anthChunks = []
+    for await (const chunk of anthStream) anthChunks.push(chunk)
+    expect(anthChunks[anthChunks.length - 1]).toEqual({
+      type: 'done',
+      text: 'Hi there',
+      usage: { inputTokens: 10, outputTokens: 5, cachedTokens: 2, totalTokens: 15 },
+    })
+
+    let gemUrl = ''
+    const gemStream = streamModel({
+      baseUrl: 'https://generativelanguage.googleapis.com',
+      apiKey: 'AIzaGemStream',
+      model: 'gemini-2.5-flash',
+      protocol: 'gemini_v1beta',
+      userPrompt: 'hi',
+      fetcher: (async (input: string | URL | Request) => {
+        gemUrl = String(input)
+        return new Response(
+          makeChunkedStream([
+            'data: {"candidates":[{"content":{"parts":[{"text":"thought","thought":true},{"text":"Gem"}]}}]}\n\n',
+            'data: {"candidates":[{"content":{"parts":[{"text":"OK"}]}}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":2,"totalTokenCount":6}}\n\n',
+          ]),
+          { status: 200 },
+        )
+      }) as unknown as typeof fetch,
+    })
+    const gemChunks = []
+    for await (const chunk of gemStream) gemChunks.push(chunk)
+    expect(gemUrl).toContain(':streamGenerateContent?alt=sse')
+    expect(gemChunks[gemChunks.length - 1]).toEqual({
+      type: 'done',
+      text: 'GemOK',
+      usage: { inputTokens: 4, outputTokens: 2, totalTokens: 6 },
+    })
+
+    const chatStream = streamModel({
+      baseUrl: 'https://api.openai.com',
+      apiKey: 'sk-chat-stream',
+      model: 'gpt-4o',
+      protocol: 'openai_chat',
+      userPrompt: 'hi',
+      fetcher: (async () =>
+        new Response(
+          makeChunkedStream([
+            'data: {"choices":[{"delta":{"content":"A"}}]}\n\n',
+            'data: {"choices":[{"delta":{"content":"B"}}],"usage":{"prompt_tokens":2,"completion_tokens":2,"total_tokens":4}}\n\n',
+            'data: [DONE]\n\n',
+          ]),
+          { status: 200 },
+        )) as unknown as typeof fetch,
+    })
+    const sseResponse = createSseResponse(chatStream)
+    expect(sseResponse.headers.get('content-type')).toBe('text/event-stream; charset=utf-8')
+    expect(sseResponse.headers.get('cache-control')).toBe('no-store')
+    const sseText = await sseResponse.text()
+    expect(sseText).toContain('event: delta')
+    expect(sseText).toContain('event: done')
+    expect(sseText).toContain('"text":"AB"')
+
+    // Redirect rejected in streamModel
+    const redirStream = streamModel({
+      baseUrl: 'https://api.openai.com',
+      apiKey: 'sk-redir-stream',
+      model: 'gpt-4o',
+      protocol: 'openai_chat',
+      userPrompt: 'hi',
+      fetcher: (async () => new Response(null, { status: 302 })) as unknown as typeof fetch,
+    })
+    await expect(redirStream.next()).rejects.toMatchObject({ status: 302, code: 'REDIRECT_BLOCKED' })
+
+    // Caller AbortSignal cancels streamModel
+    const ac = new AbortController()
+    ac.abort()
+    const abortedStream = streamModel({
+      baseUrl: 'https://api.openai.com',
+      apiKey: 'sk-abort-stream',
+      model: 'gpt-4o',
+      protocol: 'openai_chat',
+      userPrompt: 'hi',
+      signal: ac.signal,
+      fetcher: (async (_u: string | URL | Request, init?: RequestInit) => {
+        if (init?.signal?.aborted) throw new Error('aborted')
+        return new Response('')
+      }) as unknown as typeof fetch,
+    })
+    await expect(abortedStream.next()).rejects.toMatchObject({ code: 'ABORTED', retryable: false })
+  })
+
+  it('retries once on transient error and falls back to secondary target in invokeWithFallback', async () => {
+    const attempts: string[] = []
+    const targets = [
+      { baseUrl: 'https://api.openai.com', apiKey: 'sk-p1', model: 'gpt-4.1', protocol: 'openai_responses' as const },
+      { baseUrl: 'https://api.anthropic.com', apiKey: 'sk-p2', model: 'claude-sonnet-4-5', protocol: 'anthropic_messages' as const },
+    ]
+    const fetcher = (async (input: string | URL | Request) => {
+      const url = String(input)
+      attempts.push(url)
+      if (url.includes('/v1/responses')) {
+        return new Response(JSON.stringify({ error: { message: 'server busy' } }), { status: 503 })
+      }
+      return Response.json({ content: [{ text: 'from fallback' }] })
+    }) as unknown as typeof fetch
+
+    const res = await invokeWithFallback(targets, {
+      userPrompt: 'hi',
+      retryDelayMs: 0,
+      fetcher,
+    })
+    expect(attempts).toEqual([
+      'https://api.openai.com/v1/responses',
+      'https://api.openai.com/v1/responses',
+      'https://api.anthropic.com/v1/messages',
+    ])
+    expect(res.usedFallback).toBe(true)
+    expect(res.resolved.model).toBe('claude-sonnet-4-5')
+    expect(res.text).toBe('from fallback')
+
+    // Non-retryable 401 skips retry and moves straight to fallback
+    const authAttempts: string[] = []
+    const authRes = await invokeWithFallback(targets, {
+      userPrompt: 'hi',
+      retryDelayMs: 0,
+      fetcher: (async (input: string | URL | Request) => {
+        const url = String(input)
+        authAttempts.push(url)
+        if (url.includes('/v1/responses')) {
+          return new Response(JSON.stringify({ error: { message: 'unauthorized' } }), { status: 401 })
+        }
+        return Response.json({ content: [{ text: 'fallback after 401' }] })
+      }) as unknown as typeof fetch,
+    })
+    expect(authAttempts).toEqual([
+      'https://api.openai.com/v1/responses',
+      'https://api.anthropic.com/v1/messages',
+    ])
+    expect(authRes.usedFallback).toBe(true)
   })
 })

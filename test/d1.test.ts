@@ -3,6 +3,7 @@ import { describe, expect, it } from 'bun:test'
 import {
   AI_PROVIDER_D1_SCHEMA_SQL,
   createD1AiProviderStore,
+  ensureAiProviderSchema,
   handleAiProviderRequest,
   type D1DatabaseLike,
   type D1PreparedStatementLike,
@@ -499,7 +500,7 @@ describe('handleAiProviderRequest', () => {
       { actorId: 'alice' },
     )
     const listed = await store.listProviders({ actorId: 'alice' })
-    expect(listed[0]?.keys.map((k) => k.label)).toEqual(['默认密钥', '密钥 2'])
+    expect(listed[0]?.keys.map((k) => k.label).sort()).toEqual(['密钥 2', '默认密钥'])
 
     sqlite.close()
   })
@@ -857,6 +858,248 @@ describe('handleAiProviderRequest', () => {
     )
     const labels = (await store.listProviders({ actorId: 'alice' }))[0]!.keys.map((k) => k.label).sort()
     expect(labels).toEqual(['密钥 2', '密钥 3', '默认密钥'])
+
+    sqlite.close()
+  })
+
+  it('upgrades a v0.2 database idempotently via ensureAiProviderSchema', async () => {
+    const { db, sqlite } = createSqliteD1Shim()
+    // Seed exact v0.2 schema without last_test_*, fallback_*, enabled, or ai_usage_daily
+    sqlite.exec(`
+      CREATE TABLE ai_providers (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        preset TEXT NOT NULL,
+        base_url TEXT NOT NULL,
+        visibility TEXT NOT NULL DEFAULT 'team',
+        created_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE ai_provider_keys (
+        id TEXT PRIMARY KEY,
+        provider_id TEXT NOT NULL REFERENCES ai_providers(id) ON DELETE CASCADE,
+        label TEXT NOT NULL,
+        api_key_enc TEXT NOT NULL,
+        api_key_hint TEXT NOT NULL,
+        default_protocol TEXT NOT NULL,
+        base_url_override TEXT,
+        models_json TEXT NOT NULL,
+        is_default INTEGER NOT NULL DEFAULT 0,
+        default_model_id TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE ai_feature_routes (
+        feature TEXT PRIMARY KEY,
+        key_id TEXT REFERENCES ai_provider_keys(id) ON DELETE SET NULL,
+        model_id TEXT,
+        updated_at INTEGER NOT NULL
+      );
+      INSERT INTO ai_providers VALUES ('p1', 'OpenAI', 'openai', 'https://api.openai.com', 'team', 'alice', 1, 1);
+      INSERT INTO ai_provider_keys VALUES ('k1', 'p1', 'Main', 'enc', 'sk-...1', 'openai_responses', NULL, '[{"id":"gpt-4.1"}]', 1, 'gpt-4.1', 1, 1);
+      INSERT INTO ai_feature_routes VALUES ('summary', 'k1', 'gpt-4.1', 1);
+    `)
+
+    await ensureAiProviderSchema(db)
+    await ensureAiProviderSchema(db)
+
+    const store = createD1AiProviderStore(db, { secret: TEST_SECRET })
+    const providers = await store.listProviders({ actorId: 'alice' })
+    expect(providers[0]?.keys[0]?.last_test_ok).toBeNull()
+    const routes = await store.listRoutes({ actorId: 'alice' })
+    expect(routes[0]).toMatchObject({
+      feature: 'summary',
+      key_id: 'k1',
+      model_id: 'gpt-4.1',
+      fallback_key_id: null,
+      fallback_model_id: null,
+      enabled: true,
+    })
+
+    sqlite.close()
+  })
+
+  it('persists test health, supports fallback routes & enabled=false, cleans up fallbacks, and tracks daily usage', async () => {
+    const { db, sqlite } = createSqliteD1Shim()
+    await ensureAiProviderSchema(db)
+    const store = createD1AiProviderStore(db, { secret: TEST_SECRET })
+
+    const p1 = await store.createProvider(
+      {
+        name: 'OpenAI',
+        preset: 'openai',
+        base_url: 'https://api.openai.com',
+        initial_key: {
+          api_key: 'sk-persist-health-1111',
+          default_protocol: 'openai_responses',
+          models: [{ id: 'gpt-4.1' }, { id: 'gpt-4.1-mini' }],
+          is_default: true,
+        },
+      },
+      { actorId: 'alice' },
+    )
+    const p2 = await store.createProvider(
+      {
+        name: 'Anthropic',
+        preset: 'anthropic',
+        base_url: 'https://api.anthropic.com',
+        initial_key: {
+          api_key: 'sk-fallback-key-2222',
+          default_protocol: 'anthropic_messages',
+          models: [{ id: 'claude-sonnet-4-5' }, { id: 'claude-haiku-4-5' }],
+        },
+      },
+      { actorId: 'alice' },
+    )
+
+    // testKey persists health
+    await store.testKey(
+      p1.key_id!,
+      'gpt-4.1',
+      { actorId: 'alice' },
+      (async () => Response.json({ output_text: 'OK' })) as unknown as typeof fetch,
+    )
+    let listed = await store.listProviders({ actorId: 'alice' })
+    let p1Key = listed.find((p) => p.id === p1.id)?.keys[0]
+    expect(p1Key).toMatchObject({
+      last_test_ok: true,
+      last_test_model: 'gpt-4.1',
+      last_test_message: '连接成功',
+    })
+    expect(typeof p1Key?.last_tested_at).toBe('number')
+
+    // testConnection with unsaved api_key does NOT overwrite saved key health
+    await store.testConnection(
+      {
+        key_id: p1.key_id!,
+        api_key: 'sk-unsaved-override-9999',
+        model: 'gpt-4.1',
+        protocol: 'openai_responses',
+      },
+      { actorId: 'alice' },
+      (async () => new Response('unauthorized', { status: 401 })) as unknown as typeof fetch,
+    )
+    listed = await store.listProviders({ actorId: 'alice' })
+    p1Key = listed.find((p) => p.id === p1.id)?.keys[0]
+    expect(p1Key?.last_test_ok).toBe(true)
+
+    // testConnection on saved key without unsaved api_key DOES persist health
+    await store.testConnection(
+      { key_id: p1.key_id!, model: 'gpt-4.1-mini' },
+      { actorId: 'alice' },
+      (async () => new Response(JSON.stringify({ error: { message: 'bad key' } }), { status: 401 })) as unknown as typeof fetch,
+    )
+    listed = await store.listProviders({ actorId: 'alice' })
+    p1Key = listed.find((p) => p.id === p1.id)?.keys[0]
+    expect(p1Key?.last_test_ok).toBe(false)
+    expect(p1Key?.last_test_model).toBe('gpt-4.1-mini')
+    expect(p1Key?.last_test_message).toContain('密钥无效或无权限')
+
+    // Fallback route validation
+    await expect(
+      store.setRoute('sum', { key_id: p1.key_id!, model_id: 'gpt-4.1', fallback_key_id: null, fallback_model_id: 'claude-sonnet-4-5' }, { actorId: 'alice' }),
+    ).rejects.toMatchObject({ status: 400, code: 'VALIDATION_ERROR' })
+
+    // Set primary + fallback + resolveTargetsForFeature dedupe
+    await store.setRoute(
+      'sum',
+      {
+        key_id: p1.key_id!,
+        model_id: 'gpt-4.1',
+        fallback_key_id: p2.key_id!,
+        fallback_model_id: 'claude-sonnet-4-5',
+        enabled: true,
+      },
+      { actorId: 'alice' },
+    )
+    const targets = await store.resolveTargetsForFeature('sum', { actorId: 'alice' })
+    expect(targets.map((t) => `${t.keyId}:${t.model}`)).toEqual([
+      `${p1.key_id}:gpt-4.1`,
+      `${p2.key_id}:claude-sonnet-4-5`,
+    ])
+
+    // enabled: false returns []
+    await store.setRoute(
+      'sum',
+      { key_id: p1.key_id!, model_id: 'gpt-4.1', fallback_key_id: p2.key_id!, fallback_model_id: 'claude-sonnet-4-5', enabled: false },
+      { actorId: 'alice' },
+    )
+    expect(await store.resolveTargetsForFeature('sum', { actorId: 'alice' })).toEqual([])
+    expect(await store.resolveModelForFeature('sum', { actorId: 'alice' })).toBeNull()
+
+    // Removing fallback model clears fallback_model_id only
+    await store.updateKey(p2.key_id!, { models: [{ id: 'claude-haiku-4-5' }], default_model_id: 'claude-haiku-4-5' }, { actorId: 'alice' })
+    expect((await store.listRoutes({ actorId: 'alice' }))[0]).toMatchObject({
+      fallback_key_id: p2.key_id!,
+      fallback_model_id: null,
+    })
+
+    // Switching fallback provider to private clears fallback_key_id & fallback_model_id
+    await store.updateProvider(p2.id, { visibility: 'private' }, { actorId: 'alice' })
+    expect((await store.listRoutes({ actorId: 'alice' }))[0]).toMatchObject({
+      fallback_key_id: null,
+      fallback_model_id: null,
+    })
+
+    // Restore team + bind fallback again, then deleteKey clears fallback
+    await store.updateProvider(p2.id, { visibility: 'team' }, { actorId: 'alice' })
+    await store.setRoute(
+      'sum',
+      { key_id: p1.key_id!, model_id: 'gpt-4.1', fallback_key_id: p2.key_id!, fallback_model_id: 'claude-haiku-4-5' },
+      { actorId: 'alice' },
+    )
+    await store.deleteKey(p2.key_id!, { actorId: 'alice' })
+    expect((await store.listRoutes({ actorId: 'alice' }))[0]).toMatchObject({
+      fallback_key_id: null,
+      fallback_model_id: null,
+    })
+
+    // Daily usage stats & GET /usage
+    const today = new Date().toISOString().slice(0, 10)
+    await store.recordUsage({ feature: 'crm:parse', providerId: p1.id, modelId: 'gpt-4.1', ok: true, latencyMs: 200, inputTokens: 100, outputTokens: 50, cachedTokens: 10, date: today })
+    await store.recordUsage({ feature: 'crm:parse', providerId: p1.id, modelId: 'gpt-4.1', ok: false, latencyMs: 400, inputTokens: 80, outputTokens: 0, date: today })
+    await store.recordUsage({ feature: 'mail:summary', providerId: p1.id, modelId: 'gpt-4.1', ok: true, latencyMs: 100, inputTokens: 50, outputTokens: 20, date: today })
+
+    const usageRes = await handleAiProviderRequest(
+      new Request('https://app.example.com/api/ai/usage?days=7&prefix=crm:'),
+      store,
+      { canManage: false, actorId: 'viewer', basePath: '/api/ai' },
+    )
+    expect(usageRes?.status).toBe(200)
+    expect(usageRes?.headers.get('cache-control')).toBe('no-store')
+    const usageJson = (await usageRes!.json()) as {
+      days: number
+      totalRequests: number
+      totalErrors: number
+      successRate: number
+      avgLatencyMs: number
+      byFeature: Array<{ feature: string }>
+    }
+    expect(usageJson.days).toBe(7)
+    expect(usageJson.totalRequests).toBe(2)
+    expect(usageJson.totalErrors).toBe(1)
+    expect(usageJson.successRate).toBe(0.5)
+    expect(usageJson.avgLatencyMs).toBe(300)
+    expect(usageJson.byFeature.map((f) => f.feature)).toEqual(['crm:parse'])
+
+    const badDays = await handleAiProviderRequest(
+      new Request('https://app.example.com/api/ai/usage?days=abc'),
+      store,
+      { canManage: false, basePath: '/api/ai' },
+    )
+    expect(badDays?.status).toBe(400)
+
+    const methodNotAllowed = await handleAiProviderRequest(
+      new Request('https://app.example.com/api/ai/usage', { method: 'POST' }),
+      store,
+      { canManage: true, basePath: '/api/ai' },
+    )
+    expect(methodNotAllowed?.status).toBe(405)
+
+    // LIKE wildcard escaping in prefix
+    const wildSummary = await store.getUsageSummary(7, '%')
+    expect(wildSummary.totalRequests).toBe(0)
 
     sqlite.close()
   })

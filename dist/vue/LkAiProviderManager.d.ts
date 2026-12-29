@@ -1,10 +1,14 @@
-import { type PropType } from 'vue';
+import { type PropType, type VNode } from 'vue';
 import { type AiFeatureDefinition, type AiProvider, type AiProviderClient } from '../core/index.js';
 export interface LkAiProviderManagerProps {
     client: AiProviderClient;
     canManage?: boolean;
     features?: readonly AiFeatureDefinition[];
     showVisibility?: boolean;
+    showUsage?: boolean;
+    routesFirst?: boolean;
+    showFallback?: boolean;
+    showEnableToggle?: boolean;
     teleportTo?: string | false;
 }
 export declare const LkAiProviderManager: import("vue").DefineComponent<import("vue").ExtractPropTypes<{
@@ -24,11 +28,27 @@ export declare const LkAiProviderManager: import("vue").DefineComponent<import("
         type: BooleanConstructor;
         default: boolean;
     };
+    showUsage: {
+        type: BooleanConstructor;
+        default: boolean;
+    };
+    routesFirst: {
+        type: BooleanConstructor;
+        default: boolean;
+    };
+    showFallback: {
+        type: BooleanConstructor;
+        default: boolean;
+    };
+    showEnableToggle: {
+        type: BooleanConstructor;
+        default: boolean;
+    };
     teleportTo: {
         type: PropType<string | false>;
         default: string;
     };
-}>, () => import("vue").VNode<import("vue").RendererNode, import("vue").RendererElement, {
+}>, () => VNode<import("vue").RendererNode, import("vue").RendererElement, {
     [key: string]: any;
 }>, {}, {}, {}, import("vue").ComponentOptionsMixin, import("vue").ComponentOptionsMixin, {
     updated: (_providers: AiProvider[]) => true;
@@ -49,6 +69,22 @@ export declare const LkAiProviderManager: import("vue").DefineComponent<import("
         type: BooleanConstructor;
         default: boolean;
     };
+    showUsage: {
+        type: BooleanConstructor;
+        default: boolean;
+    };
+    routesFirst: {
+        type: BooleanConstructor;
+        default: boolean;
+    };
+    showFallback: {
+        type: BooleanConstructor;
+        default: boolean;
+    };
+    showEnableToggle: {
+        type: BooleanConstructor;
+        default: boolean;
+    };
     teleportTo: {
         type: PropType<string | false>;
         default: string;
@@ -59,5 +95,9 @@ export declare const LkAiProviderManager: import("vue").DefineComponent<import("
     canManage: boolean;
     features: readonly AiFeatureDefinition[];
     showVisibility: boolean;
+    showUsage: boolean;
+    routesFirst: boolean;
+    showFallback: boolean;
+    showEnableToggle: boolean;
     teleportTo: string | false;
 }, {}, {}, {}, string, import("vue").ComponentProvideOptions, true, {}, any>;
