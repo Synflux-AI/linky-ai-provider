@@ -37,10 +37,20 @@ export interface InvokeJsonSchema {
     schema: Record<string, unknown>;
     strict?: boolean;
 }
+export interface AiAttemptEvent {
+    model: string;
+    protocol: AiProtocol;
+    attempt: number;
+    ok: boolean;
+    latencyMs: number;
+    usage?: NormalizedAiUsage;
+    errorCode?: string;
+}
 export interface InvokeJsonOptions<T = unknown> extends InvokeModelOptions {
     jsonSchema?: InvokeJsonSchema;
     validate?: (parsed: unknown) => T;
     maxFormatRetries?: number;
+    onAttempt?: (event: AiAttemptEvent) => void;
 }
 export interface InvokeJsonResult<T = unknown> {
     data: T;
@@ -58,9 +68,12 @@ export interface FallbackModelTarget {
     model: string;
     protocol: AiProtocol;
 }
-export interface InvokeWithFallbackOptions extends Omit<InvokeModelOptions, 'baseUrl' | 'apiKey' | 'model' | 'protocol'> {
+export interface InvokeWithFallbackOptions<T extends FallbackModelTarget = FallbackModelTarget> extends Omit<InvokeModelOptions, 'baseUrl' | 'apiKey' | 'model' | 'protocol'> {
     retryTransient?: boolean;
     retryDelayMs?: number;
+    onAttempt?: (event: AiAttemptEvent & {
+        target: T;
+    }) => void;
 }
 export interface InvokeWithFallbackResult<T extends FallbackModelTarget = FallbackModelTarget> extends InvokeModelResult {
     resolved: T;
@@ -90,6 +103,6 @@ export declare function invokeModel(options: InvokeModelOptions): Promise<Invoke
 export declare function invokeJson<T = unknown>(options: InvokeJsonOptions<T>): Promise<InvokeJsonResult<T>>;
 export declare function streamModel(options: StreamModelOptions): AsyncGenerator<AiStreamChunk>;
 export declare function createSseResponse(stream: AsyncGenerator<AiStreamChunk>): Response;
-export declare function invokeWithFallback<T extends FallbackModelTarget>(targets: readonly T[], options: InvokeWithFallbackOptions): Promise<InvokeWithFallbackResult<T>>;
+export declare function invokeWithFallback<T extends FallbackModelTarget>(targets: readonly T[], options: InvokeWithFallbackOptions<T>): Promise<InvokeWithFallbackResult<T>>;
 export declare function discoverModels(options: DiscoverModelsOptions): Promise<AiModelEntry[]>;
 export declare function testModelKey(options: TestModelKeyOptions): Promise<AiTestKeyResult>;
