@@ -1178,3 +1178,122 @@ describe('v0.3 server runtime primitives', () => {
     expect(calls).toBe(1)
   })
 })
+
+describe('onAttempt telemetry callbacks', () => {
+  it('invokeJson reports tokens and status for every attempt including INVALID_JSON and transport errors', async () => {
+    const events: Array<{ model: string; attempt: number; ok: boolean; errorCode?: string; input?: number; output?: number }> = []
+    let callCount = 0
+    const mockFetcher = Object.assign(
+      async () => {
+        callCount += 1
+        if (callCount === 1) {
+          return new Response(
+            JSON.stringify({
+              choices: [{ message: { content: 'not json at all' } }],
+              usage: { prompt_tokens: 100, completion_tokens: 10 },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: '{"ok":true}' } }],
+            usage: { prompt_tokens: 120, completion_tokens: 15 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      },
+      { preconnect: () => {} },
+    ) as typeof fetch
+
+    const res = await invokeJson({
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: 'sk-test-key',
+      model: 'gpt-demo',
+      protocol: 'openai_chat',
+      userPrompt: 'hi',
+      maxFormatRetries: 1,
+      fetcher: mockFetcher,
+      onAttempt: (evt) => {
+        events.push({
+          model: evt.model,
+          attempt: evt.attempt,
+          ok: evt.ok,
+          errorCode: evt.errorCode,
+          input: evt.usage?.inputTokens,
+          output: evt.usage?.outputTokens,
+        })
+      },
+    })
+
+    expect(res.data).toEqual({ ok: true })
+    expect(events).toEqual([
+      { model: 'gpt-demo', attempt: 1, ok: false, errorCode: 'INVALID_JSON', input: 100, output: 10 },
+      { model: 'gpt-demo', attempt: 2, ok: true, errorCode: undefined, input: 120, output: 15 },
+    ])
+
+    const errEvents: Array<{ ok: boolean; errorCode?: string }> = []
+    await expect(
+      invokeJson({
+        baseUrl: 'https://api.example.com/v1',
+        apiKey: 'sk-test-key',
+        model: 'gpt-demo',
+        protocol: 'openai_chat',
+        userPrompt: 'hi',
+        fetcher: Object.assign(async () => new Response('boom', { status: 500 }), { preconnect: () => {} }) as typeof fetch,
+        onAttempt: (evt) => {
+          errEvents.push({ ok: evt.ok, errorCode: evt.errorCode })
+        },
+      }),
+    ).rejects.toThrow()
+    expect(errEvents).toHaveLength(1)
+    expect(errEvents[0]?.ok).toBe(false)
+  })
+
+  it('invokeWithFallback reports primary failure and fallback success', async () => {
+    const events: Array<{ model: string; ok: boolean; errorCode?: string; input?: number }> = []
+    const mockFetcher = Object.assign(
+      async (_url: string | URL | Request, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { model?: string }
+        if (body.model === 'primary-model') {
+          return new Response('bad auth', { status: 401 })
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: 'fallback ok' } }],
+            usage: { prompt_tokens: 50, completion_tokens: 5 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      },
+      { preconnect: () => {} },
+    ) as typeof fetch
+
+    const res = await invokeWithFallback(
+      [
+        { baseUrl: 'https://api.example.com/v1', apiKey: 'sk-primary', model: 'primary-model', protocol: 'openai_chat' },
+        { baseUrl: 'https://api.example.com/v1', apiKey: 'sk-fallback', model: 'fallback-model', protocol: 'openai_chat' },
+      ],
+      {
+        userPrompt: 'ping',
+        retryDelayMs: 0,
+        fetcher: mockFetcher,
+        onAttempt: (evt) => {
+          events.push({
+            model: evt.target.model,
+            ok: evt.ok,
+            errorCode: evt.errorCode,
+            input: evt.usage?.inputTokens,
+          })
+        },
+      },
+    )
+
+    expect(res.usedFallback).toBe(true)
+    expect(res.text).toBe('fallback ok')
+    expect(events).toEqual([
+      { model: 'primary-model', ok: false, errorCode: 'AUTH_ERROR', input: undefined },
+      { model: 'fallback-model', ok: true, errorCode: undefined, input: 50 },
+    ])
+  })
+})

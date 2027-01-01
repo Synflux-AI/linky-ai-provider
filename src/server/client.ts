@@ -71,10 +71,21 @@ export interface InvokeJsonSchema {
   strict?: boolean
 }
 
+export interface AiAttemptEvent {
+  model: string
+  protocol: AiProtocol
+  attempt: number
+  ok: boolean
+  latencyMs: number
+  usage?: NormalizedAiUsage
+  errorCode?: string
+}
+
 export interface InvokeJsonOptions<T = unknown> extends InvokeModelOptions {
   jsonSchema?: InvokeJsonSchema
   validate?: (parsed: unknown) => T
   maxFormatRetries?: number
+  onAttempt?: (event: AiAttemptEvent) => void
 }
 
 export interface InvokeJsonResult<T = unknown> {
@@ -95,10 +106,11 @@ export interface FallbackModelTarget {
   protocol: AiProtocol
 }
 
-export interface InvokeWithFallbackOptions
+export interface InvokeWithFallbackOptions<T extends FallbackModelTarget = FallbackModelTarget>
   extends Omit<InvokeModelOptions, 'baseUrl' | 'apiKey' | 'model' | 'protocol'> {
   retryTransient?: boolean
   retryDelayMs?: number
+  onAttempt?: (event: AiAttemptEvent & { target: T }) => void
 }
 
 export interface InvokeWithFallbackResult<T extends FallbackModelTarget = FallbackModelTarget>
@@ -923,20 +935,50 @@ export async function invokeJson<T = unknown>(
   let lastError: unknown
   let lastRawStatus = 0
 
+  const emitAttempt = (event: AiAttemptEvent) => {
+    try {
+      options.onAttempt?.(event)
+    } catch {
+      // Telemetry callbacks must never break inference.
+    }
+  }
+
   for (let attempt = 1; attempt <= maxRetries + 1; attempt += 1) {
-    const result = await executeInvoke(
-      {
-        ...options,
-        userPrompt: undefined,
-        messages: currentMessages,
-      },
-      { json: true, jsonSchema: options.jsonSchema },
-    )
+    const attemptStart = Date.now()
+    let result: InvokeModelResult
+    try {
+      result = await executeInvoke(
+        {
+          ...options,
+          userPrompt: undefined,
+          messages: currentMessages,
+        },
+        { json: true, jsonSchema: options.jsonSchema },
+      )
+    } catch (err) {
+      emitAttempt({
+        model: options.model,
+        protocol: options.protocol,
+        attempt,
+        ok: false,
+        latencyMs: Date.now() - attemptStart,
+        errorCode: err instanceof AiInvokeError ? err.code : 'UNKNOWN_ERROR',
+      })
+      throw err
+    }
     lastRawStatus = result.rawStatus
 
     try {
       const parsed = extractJsonFromText(result.text)
       const data = options.validate ? options.validate(parsed) : (parsed as T)
+      emitAttempt({
+        model: options.model,
+        protocol: options.protocol,
+        attempt,
+        ok: true,
+        latencyMs: Date.now() - attemptStart,
+        ...(result.normalizedUsage ? { usage: result.normalizedUsage } : {}),
+      })
       const out: InvokeJsonResult<T> = {
         data,
         text: result.text,
@@ -948,6 +990,15 @@ export async function invokeJson<T = unknown>(
       return out
     } catch (err) {
       lastError = err
+      emitAttempt({
+        model: options.model,
+        protocol: options.protocol,
+        attempt,
+        ok: false,
+        latencyMs: Date.now() - attemptStart,
+        ...(result.normalizedUsage ? { usage: result.normalizedUsage } : {}),
+        errorCode: 'INVALID_JSON',
+      })
       if (attempt <= maxRetries) {
         const reason =
           err instanceof Error ? redactApiKey(err.message, options.apiKey).slice(0, 200) : '格式错误'
@@ -1277,7 +1328,7 @@ export function createSseResponse(stream: AsyncGenerator<AiStreamChunk>): Respon
 
 export async function invokeWithFallback<T extends FallbackModelTarget>(
   targets: readonly T[],
-  options: InvokeWithFallbackOptions,
+  options: InvokeWithFallbackOptions<T>,
 ): Promise<InvokeWithFallbackResult<T>> {
   if (targets.length === 0) {
     throw new AiInvokeError(0, 'NO_TARGET', '没有可用的模型调用目标。', false)
@@ -1286,7 +1337,14 @@ export async function invokeWithFallback<T extends FallbackModelTarget>(
   const start = Date.now()
   const shouldRetryTransient = options.retryTransient !== false
   const retryDelayMs = Math.max(0, options.retryDelayMs ?? 250)
-  const { retryTransient: _rt, retryDelayMs: _rd, ...invokeOpts } = options
+  const { retryTransient: _rt, retryDelayMs: _rd, onAttempt, ...invokeOpts } = options
+  const emitAttempt = (event: AiAttemptEvent & { target: T }) => {
+    try {
+      onAttempt?.(event)
+    } catch {
+      // Telemetry callbacks must never break inference.
+    }
+  }
   let lastError: unknown
 
   for (let idx = 0; idx < targets.length; idx += 1) {
@@ -1294,6 +1352,7 @@ export async function invokeWithFallback<T extends FallbackModelTarget>(
     const maxAttempts = shouldRetryTransient ? 2 : 1
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      const attemptStart = Date.now()
       try {
         const result = await invokeModel({
           ...invokeOpts,
@@ -1302,6 +1361,15 @@ export async function invokeWithFallback<T extends FallbackModelTarget>(
           model: target.model,
           protocol: target.protocol,
         })
+        emitAttempt({
+          target,
+          model: target.model,
+          protocol: target.protocol,
+          attempt,
+          ok: true,
+          latencyMs: Date.now() - attemptStart,
+          ...(result.normalizedUsage ? { usage: result.normalizedUsage } : {}),
+        })
         return {
           ...result,
           resolved: target,
@@ -1309,6 +1377,15 @@ export async function invokeWithFallback<T extends FallbackModelTarget>(
           latencyMs: Date.now() - start,
         }
       } catch (err) {
+        emitAttempt({
+          target,
+          model: target.model,
+          protocol: target.protocol,
+          attempt,
+          ok: false,
+          latencyMs: Date.now() - attemptStart,
+          errorCode: err instanceof AiInvokeError ? err.code : 'UNKNOWN_ERROR',
+        })
         if (options.signal?.aborted) throw err
         lastError = err
         const isRetryable = err instanceof AiInvokeError && err.retryable

@@ -765,16 +765,47 @@ export async function invokeJson(options) {
     let currentMessages = baseMessages;
     let lastError;
     let lastRawStatus = 0;
+    const emitAttempt = (event) => {
+        try {
+            options.onAttempt?.(event);
+        }
+        catch {
+            // Telemetry callbacks must never break inference.
+        }
+    };
     for (let attempt = 1; attempt <= maxRetries + 1; attempt += 1) {
-        const result = await executeInvoke({
-            ...options,
-            userPrompt: undefined,
-            messages: currentMessages,
-        }, { json: true, jsonSchema: options.jsonSchema });
+        const attemptStart = Date.now();
+        let result;
+        try {
+            result = await executeInvoke({
+                ...options,
+                userPrompt: undefined,
+                messages: currentMessages,
+            }, { json: true, jsonSchema: options.jsonSchema });
+        }
+        catch (err) {
+            emitAttempt({
+                model: options.model,
+                protocol: options.protocol,
+                attempt,
+                ok: false,
+                latencyMs: Date.now() - attemptStart,
+                errorCode: err instanceof AiInvokeError ? err.code : 'UNKNOWN_ERROR',
+            });
+            throw err;
+        }
         lastRawStatus = result.rawStatus;
         try {
             const parsed = extractJsonFromText(result.text);
             const data = options.validate ? options.validate(parsed) : parsed;
+            emitAttempt({
+                model: options.model,
+                protocol: options.protocol,
+                attempt,
+                ok: true,
+                latencyMs: Date.now() - attemptStart,
+                ...(result.normalizedUsage ? { usage: result.normalizedUsage } : {}),
+            });
             const out = {
                 data,
                 text: result.text,
@@ -789,6 +820,15 @@ export async function invokeJson(options) {
         }
         catch (err) {
             lastError = err;
+            emitAttempt({
+                model: options.model,
+                protocol: options.protocol,
+                attempt,
+                ok: false,
+                latencyMs: Date.now() - attemptStart,
+                ...(result.normalizedUsage ? { usage: result.normalizedUsage } : {}),
+                errorCode: 'INVALID_JSON',
+            });
             if (attempt <= maxRetries) {
                 const reason = err instanceof Error ? redactApiKey(err.message, options.apiKey).slice(0, 200) : '格式错误';
                 currentMessages = [
@@ -1103,12 +1143,21 @@ export async function invokeWithFallback(targets, options) {
     const start = Date.now();
     const shouldRetryTransient = options.retryTransient !== false;
     const retryDelayMs = Math.max(0, options.retryDelayMs ?? 250);
-    const { retryTransient: _rt, retryDelayMs: _rd, ...invokeOpts } = options;
+    const { retryTransient: _rt, retryDelayMs: _rd, onAttempt, ...invokeOpts } = options;
+    const emitAttempt = (event) => {
+        try {
+            onAttempt?.(event);
+        }
+        catch {
+            // Telemetry callbacks must never break inference.
+        }
+    };
     let lastError;
     for (let idx = 0; idx < targets.length; idx += 1) {
         const target = targets[idx];
         const maxAttempts = shouldRetryTransient ? 2 : 1;
         for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+            const attemptStart = Date.now();
             try {
                 const result = await invokeModel({
                     ...invokeOpts,
@@ -1116,6 +1165,15 @@ export async function invokeWithFallback(targets, options) {
                     apiKey: target.apiKey,
                     model: target.model,
                     protocol: target.protocol,
+                });
+                emitAttempt({
+                    target,
+                    model: target.model,
+                    protocol: target.protocol,
+                    attempt,
+                    ok: true,
+                    latencyMs: Date.now() - attemptStart,
+                    ...(result.normalizedUsage ? { usage: result.normalizedUsage } : {}),
                 });
                 return {
                     ...result,
@@ -1125,6 +1183,15 @@ export async function invokeWithFallback(targets, options) {
                 };
             }
             catch (err) {
+                emitAttempt({
+                    target,
+                    model: target.model,
+                    protocol: target.protocol,
+                    attempt,
+                    ok: false,
+                    latencyMs: Date.now() - attemptStart,
+                    errorCode: err instanceof AiInvokeError ? err.code : 'UNKNOWN_ERROR',
+                });
                 if (options.signal?.aborted)
                     throw err;
                 lastError = err;
