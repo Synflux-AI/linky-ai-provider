@@ -13,6 +13,7 @@ export {
   invokeWithFallback,
   streamModel,
   testModelKey,
+  type AiAttemptEvent,
   type ChatMessage,
   type DiscoverModelsOptions,
   type FallbackModelTarget,
